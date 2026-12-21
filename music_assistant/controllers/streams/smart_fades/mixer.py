@@ -10,7 +10,12 @@ from typing import TYPE_CHECKING, cast
 
 from music_assistant_models.enums import CrossfadeMode
 
+from music_assistant.constants import CONF_DJ_BPM_SYNC, CONF_PLAYER_QUEUES
 from music_assistant.controllers.streams.audio_analysis import SMART_FADES_ANALYSIS_DOMAIN
+from music_assistant.controllers.streams.smart_fades.dj import (
+    adaptive_enabled,
+    select_adaptive_transition,
+)
 from music_assistant.controllers.streams.smart_fades.fades import (
     SmartCrossFade,
     SmartFade,
@@ -79,12 +84,6 @@ class SmartFadesMixer:
         :param manual_skip: Blend an arbitrary cut without trimming a natural track ending.
         :param preset: Fixed transition to use with a standard crossfade.
         """
-        if manual_skip or early_cut:
-            # The normal silence detector discards the final 200 ms unconditionally.
-            # At a manual cut these are live samples, possibly the entire remaining tail.
-            fade = StandardCrossFade(self.logger, standard_crossfade_duration, preset=preset)
-            fade.build(len(fade_out_data), fade_in_bytes_len, pcm_format)
-            return fade
         if mode == CrossfadeMode.VOICE_OVER:
             # a declared transition: played as declared, never planned or degraded
             voice_over = VoiceOverFade(logger=self.logger)
@@ -99,7 +98,26 @@ class SmartFadesMixer:
         # degradation chain: smart-crossfade → standard; richer modes prepend their builder
         smart_fade: SmartFade | None = None
         fade_out_analysis: AudioAnalysisData | None = None
-        if mode == CrossfadeMode.SMART_CROSSFADE:
+        tempo_ratio = 1.0
+        adaptive = adaptive_enabled(self.streams.mass)
+        if adaptive:
+            preset, tempo_ratio = await self.adaptive_transition(
+                fade_out_streamdetails, fade_in_streamdetails, preset
+            )
+        if manual_skip or early_cut:
+            # At an artificial boundary the collected samples are the transition.
+            # A quick cut must not play the unused tail before its 1.5 s overlap.
+            fade = StandardCrossFade(
+                self.logger, standard_crossfade_duration, preset=preset, tempo_ratio=tempo_ratio
+            )
+            if preset == "quick_cut":
+                limit = int(fade.crossfade_duration * pcm_format.pcm_sample_size)
+                fade.trailing_silence_bytes = max(0, len(fade_out_data) - limit)
+            fade.build(
+                len(fade_out_data) - fade.trailing_silence_bytes, fade_in_bytes_len, pcm_format
+            )
+            return fade
+        if not adaptive and mode == CrossfadeMode.SMART_CROSSFADE:
             smart_fade, fade_out_analysis = await self._build_smart_crossfade(
                 fade_in_streamdetails=fade_in_streamdetails,
                 fade_out_streamdetails=fade_out_streamdetails,
@@ -115,8 +133,28 @@ class SmartFadesMixer:
                 standard_crossfade_duration=standard_crossfade_duration,
                 fade_out_analysis=fade_out_analysis,
                 preset=preset,
+                tempo_ratio=tempo_ratio,
             )
         return smart_fade
+
+    async def adaptive_transition(
+        self, outgoing: StreamDetails, incoming: StreamDetails, fallback: str
+    ) -> tuple[str, float]:
+        """Read only existing Smart Fades rows. Never enqueue or wait for analysis."""
+        try:
+            a, b = await self._load_analyses(outgoing, incoming)
+        except Exception as err:  # noqa: BLE001 - optional metadata must not interrupt playback
+            self.logger.warning("Cannot read Smart Fades tempos, using %s: %s", fallback, err)
+            return fallback, 1.0
+        sync = (
+            self.streams.mass.config.get_raw_core_config_value(
+                CONF_PLAYER_QUEUES, CONF_DJ_BPM_SYNC, False
+            )
+            is True
+        )
+        return select_adaptive_transition(
+            a.bpm if a else None, b.bpm if b else None, fallback, sync
+        )
 
     async def mix(
         self,
@@ -176,6 +214,7 @@ class SmartFadesMixer:
         standard_crossfade_duration: int,
         fade_out_analysis: AudioAnalysisData | None = None,
         preset: str = "standard",
+        tempo_ratio: float = 1.0,
     ) -> StandardCrossFade:
         """
         Build a StandardCrossFade — the tail of the degradation chain, never fails.
@@ -214,6 +253,7 @@ class SmartFadesMixer:
             logger=self.logger,
             crossfade_duration=standard_crossfade_duration,
             trailing_silence_bytes=trailing_silence_bytes,
+            tempo_ratio=tempo_ratio,
             preset=preset,
         )
         smart_fade.build(len(fade_out_data) - trailing_silence_bytes, fade_in_bytes_len, pcm_format)

@@ -1,8 +1,10 @@
 # Home Assistant Party Edition
 
 Use `build/ha-party-edition` for combined testing and add-on releases.
-Open upstream pull requests from the individual feature branches against
-`music-assistant/server:dev`. Each branch can be tested independently.
+The outro branch starts at `dev` (`d37a863e0`). The adaptive branch stacks
+on the preset change at `8c3c93f39`. Review it against that preset commit,
+then target upstream dev once the preset change has landed. The combined
+build also includes the 250 Hz phase correction from `b566385ce`.
 
 | Branch | Scope |
 | --- | --- |
@@ -10,6 +12,8 @@ Open upstream pull requests from the individual feature branches against
 | [feat/dj-transition-presets](https://github.com/vitals5/server/tree/feat/dj-transition-presets) | Fixed DJ transitions and standard fallback if FFmpeg rejects a preset |
 | [feat/flow-master-limiter](https://github.com/vitals5/server/tree/feat/flow-master-limiter) | Optional peak control at the transition and final continuous output |
 | [feat/smart-intro-skip](https://github.com/vitals5/server/tree/feat/smart-intro-skip) | Bounded lookahead and media-time offsets for incoming music tracks |
+| [feat/smart-outro-trigger](https://github.com/vitals5/server/tree/feat/smart-outro-trigger) | Early crossfades at quiet endings in continuous playback |
+| [feat/adaptive-dj-transitions](https://github.com/vitals5/server/tree/feat/adaptive-dj-transitions) | Tempo-based preset selection and optional incoming tempo correction |
 
 ## Playback settings
 
@@ -39,11 +43,36 @@ buffered at the speaker can delay a skip by roughly 2–10 seconds.
   On timeout or without a clear match, playback starts at the first audible window
   or at the beginning if there was none.
 
+## Quiet endings and adaptive transitions
+
+All three new controls default to off.
+
+- **Fade early on quiet outros** checks the final 25 seconds of finite music
+  tracks at least 20 seconds long. Eight consecutive 250 ms windows below
+  -40 dBFS (silence) or -20 dBFS (quiet fade-out) start a fade when another
+  track can be mixed and enough audio remains. The producer closes the
+  outgoing reader after collecting the tail and preserves the source duration.
+  A quiet musical passage within that window can also trigger a transition.
+- **Adaptive DJ transitions** reads the two existing Smart Fades analysis
+  rows at the boundary, including manual skips. Missing tempo data uses
+  the chosen preset immediately. No separate analysis job or store is needed.
+  The closest of half, normal and double time determines the tempo difference.
+  Up to 12% selects bass swap, up to 20% selects echo out, and larger changes
+  select a 1.5-second quick cut.
+- **Match tempo during bass swaps** applies FFmpeg `atempo` to the incoming
+  overlap for differences up to 6%. The ratio is limited to 0.94–1.06.
+  The track resumes at its original tempo after the overlap. This matches
+  speed without aligning downbeats. The media clock accounts for the actual
+  incoming frames consumed, including any intro skipped before the blend.
+  A failed DJ graph retries the overlap once using standard crossfade.
+
 ## Verification and release
 
 The combined test in `tests/controllers/streams/test_party_flow.py`
 exercises real FFmpeg mixing, the limiter, intro detection and progress
-tracking for both natural and manual transitions. Run the repository
+tracking for natural, early and manual transitions. It covers both
+cached tempos and missing analysis, including a 126 to 120 BPM transition
+with drum detection and a 1.05 tempo ratio. Run the repository
 checks with `pre-commit run --all-files` and the test suite with
 `python -m pytest -n auto --dist loadfile`. Check the integration workflow
 with `actionlint .github/workflows/build-ha-addon.yml`.

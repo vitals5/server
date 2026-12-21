@@ -567,7 +567,9 @@ def fade_in_share_seconds(timing: CrossfadeTimingInfo) -> float:
 
     :param timing: The timing of the mix.
     """
-    return timing.fadein_trimmed_duration + timing.crossfade_duration
+    return (
+        timing.fadein_trimmed_duration + timing.crossfade_duration + timing.fadein_tempo_adjustment
+    )
 
 
 def bit_depth_of_source(streamdetails: StreamDetails) -> int:
@@ -2421,6 +2423,8 @@ class StreamsAudio:
                     )
                     applied_mode = applied_crossfade_mode(smart_fade, transition_mode)
                     crossfade_timing = smart_fade.timing_info
+                    if isinstance(smart_fade, StandardCrossFade) and smart_fade.tempo_ratio != 1:
+                        fade_in_buffer_size = smart_fade.incoming_size
                     next_handover = CrossfadeHandover(
                         stream=None,
                         fade_in_media_duration=0.0,
@@ -2927,12 +2931,7 @@ class StreamsAudio:
                             # the transition can start. Holding back the rest buys nothing and
                             # keeps the player waiting - a smart fade does need its full window,
                             # which is only chosen when the analysis it needs is already there.
-                            incoming_crossfade_size = min(
-                                incoming_crossfade_size,
-                                frame_aligned_pcm_size(
-                                    fade_in_share_seconds(timing_info), pcm_format
-                                ),
-                            )
+                            incoming_crossfade_size = crossfade_smart_fade.incoming_size
                         queue_track.streamdetails.seek_position = (
                             raw_seek_position
                             + fade_in_share_seconds(timing_info) * track_playback_speed

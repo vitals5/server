@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
@@ -12,11 +12,15 @@ from music_assistant_models.errors import QueueEmpty
 
 from music_assistant.constants import (
     CONF_CROSSFADE_DURATION,
+    CONF_DJ_ADAPTIVE_TRANSITIONS,
+    CONF_DJ_BPM_SYNC,
     CONF_DJ_INTRO_SKIP_MODE,
+    CONF_DJ_OUTRO_TRIM_MODE,
     CONF_DJ_TRANSITION_PRESET,
     CONF_FLOW_MASTER_LIMITER,
 )
 from music_assistant.controllers.streams import StreamsController
+from music_assistant.controllers.streams.smart_fades.fades import StandardCrossFade
 from tests.controllers.streams.transition_rig import (
     SAMPLE_SIZE,
     TEST_PCM_FORMAT,
@@ -25,7 +29,49 @@ from tests.controllers.streams.transition_rig import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Iterator
+
+    from music_assistant.controllers.streams.audio import StreamsAudio
+
+
+def _party_setup(
+    monkeypatch: pytest.MonkeyPatch, *, manual: bool
+) -> tuple[StreamsAudio, SimpleNamespace, MagicMock, SimpleNamespace, SimpleNamespace]:
+    """Keep the real mixer and feed it two music items with an optional manual cut."""
+    first = flow_queue_item("a", "A", 40)
+    target = flow_queue_item("b", "B", 40)
+    first.streamdetails.buffer.eof = not manual
+    first.streamdetails.buffer.has_readers = False
+    for item in (first, target):
+        item.streamdetails.item_id = item.queue_item_id
+        item.streamdetails.provider = "music"
+    with monkeypatch.context() as rig:
+        audio, queue, mass = two_track_flow_audio(
+            rig,
+            next_item=None if manual else target,
+            load_next=[QueueEmpty] if manual else [target, QueueEmpty],
+        )
+    monkeypatch.setattr(audio, "mark_new_playback", lambda _: None)
+    monkeypatch.setattr(
+        audio, "get_audio_buffer", AsyncMock(return_value=target.streamdetails.buffer)
+    )
+    mass.streams.mass = mass
+    mass.streams.audio = audio
+    data = mass.player_queues.queue_data.return_value
+    data.queue = queue
+    mass.player_queues.queue_data_or_none.return_value = data
+    return audio, queue, mass, first, target
+
+
+def _drum_track() -> Iterator[bytes]:
+    """Play an audible melody before adding 120 BPM kicks eight seconds in."""
+    keys = np.repeat(9750 * np.sin(np.arange(8000) * np.pi / 8), 2)
+    for _ in range(8):
+        yield keys.astype("<i2").tobytes()
+    t = np.arange(4000) / 8000
+    kicks = np.tile(np.repeat(18000 * np.sin(2 * np.pi * 65 * t) * np.exp(-18 * t), 2), 2)
+    for _ in range(32):
+        yield (keys + kicks).astype("<i2").tobytes()
 
 
 @pytest.mark.parametrize("mode", ["quiet_intro", "drum_beat"])
@@ -42,20 +88,7 @@ async def test_preset_skips_intro_and_limits_peaks(
     monkeypatch: pytest.MonkeyPatch, mode: str, preset: str, duration: int, *, manual: bool
 ) -> None:
     """The configured transition must keep the 200 ms preroll and media clock."""
-    first = flow_queue_item("a", "A", 40)
-    first.streamdetails.buffer.eof = not manual
-    first.streamdetails.buffer.has_readers = False
-    target = flow_queue_item("b", "B", 40)
-    with monkeypatch.context() as rig:
-        audio, queue, mass = two_track_flow_audio(
-            rig,
-            next_item=None if manual else target,
-            load_next=[QueueEmpty] if manual else [target, QueueEmpty],
-        )
-    monkeypatch.setattr(audio, "mark_new_playback", lambda _: None)
-    monkeypatch.setattr(
-        audio, "get_audio_buffer", AsyncMock(return_value=target.streamdetails.buffer)
-    )
+    audio, queue, mass, first, target = _party_setup(monkeypatch, manual=manual)
     settings = {
         CONF_CROSSFADE_DURATION: duration,
         CONF_DJ_TRANSITION_PRESET: preset,
@@ -65,11 +98,7 @@ async def test_preset_skips_intro_and_limits_peaks(
     mass.config.get_raw_core_config_value.side_effect = lambda _core, key, default: settings.get(
         key, default
     )
-    mass.streams.mass = mass
-    mass.streams.audio = audio
     data = mass.player_queues.queue_data.return_value
-    data.queue = queue
-    mass.player_queues.queue_data_or_none.return_value = data
     tone = np.repeat((32500 * np.sin(np.arange(8000) * np.pi / 8)).astype("<i2"), 2).tobytes()
 
     async def items(item: SimpleNamespace, **_kwargs: Any) -> AsyncGenerator[bytes]:
@@ -77,15 +106,8 @@ async def test_preset_skips_intro_and_limits_peaks(
             for _ in range(40):
                 yield tone
         elif mode == "drum_beat":
-            # A loud opening followed by 120 BPM kicks. The level-based
-            # mode would keep the entire intro on this input.
-            keys = np.frombuffer(tone, dtype="<i2") * 0.3
-            for _ in range(8):
-                yield keys.astype("<i2").tobytes()
-            t = np.arange(4000) / 8000
-            kicks = np.tile(np.repeat(18000 * np.sin(2 * np.pi * 65 * t) * np.exp(-18 * t), 2), 2)
-            for _ in range(32):
-                yield (keys + kicks).astype("<i2").tobytes()
+            for block in _drum_track():
+                yield block
         else:
             yield bytes(8 * SAMPLE_SIZE)
             for _ in range(32):
@@ -112,3 +134,85 @@ async def test_preset_skips_intro_and_limits_peaks(
         assert len(output) == round((40 - skipped) * SAMPLE_SIZE)
         mix = np.frombuffer(output[: round(overlap * SAMPLE_SIZE)], dtype="<i2")
         assert 30000 < np.max(np.abs(mix)) <= 31131
+
+
+@pytest.mark.parametrize(
+    ("manual", "bpm_b", "preset", "ratio"),
+    [
+        (False, 120, "club_bass_swap", 1.05),
+        (True, 120, "club_bass_swap", 1.05),
+        (True, 160, "quick_cut", 1.0),
+        (True, None, "echo_out", 1.0),
+    ],
+)
+async def test_adaptive_party_flow(
+    monkeypatch: pytest.MonkeyPatch, *, manual: bool, bpm_b: float | None, preset: str, ratio: float
+) -> None:
+    """Combine early endings, Smart Fades tempos, drum detection and peak limiting."""
+    audio, queue, mass, first, target = _party_setup(monkeypatch, manual=manual)
+    settings = {
+        CONF_CROSSFADE_DURATION: 5,
+        CONF_DJ_ADAPTIVE_TRANSITIONS: True,
+        CONF_DJ_BPM_SYNC: True,
+        CONF_DJ_OUTRO_TRIM_MODE: "energy_drop",
+        CONF_DJ_INTRO_SKIP_MODE: "drum_beat",
+        CONF_DJ_TRANSITION_PRESET: "echo_out" if bpm_b is None else "quick_cut",
+        CONF_FLOW_MASTER_LIMITER: True,
+    }
+    mass.config.get_raw_core_config_value.side_effect = lambda _core, key, default: settings.get(
+        key, default
+    )
+    queue.crossfade_enabled = True
+    mass.streams.smart_fades_available = True
+    mass.streams.get_crossfade_mode.side_effect = lambda q: StreamsController.get_crossfade_mode(
+        mass.streams, q
+    )
+    getter = AsyncMock(side_effect=[SimpleNamespace(bpm=126), SimpleNamespace(bpm=bpm_b)])
+    mass.streams.audio_analysis.get_audio_analysis = getter
+    data = mass.player_queues.queue_data.return_value
+    tone = np.repeat(32500 * np.sin(np.arange(8000) * np.pi / 8), 2)
+
+    async def items(item: SimpleNamespace, **_kwargs: Any) -> AsyncGenerator[bytes]:
+        if item is first:
+            for i in range(40):
+                yield (tone if i < 20 else tone * 0.04).astype("<i2").tobytes()
+            return
+        for block in _drum_track():
+            yield block
+
+    monkeypatch.setattr(audio, "get_queue_item_stream", items)
+    plans: list[StandardCrossFade] = []
+    build = audio.smart_fades_mixer.build
+
+    async def remember(**kwargs: Any) -> Any:
+        fade = await build(**kwargs)
+        assert isinstance(fade, StandardCrossFade)
+        plans.append(fade)
+        return fade
+
+    monkeypatch.setattr(audio.smart_fades_mixer, "build", remember)
+    stream = audio.get_queue_flow_stream(cast("Any", queue), cast("Any", first), TEST_PCM_FORMAT)
+    first_part = await anext(stream)
+    if manual:
+        assert await StreamsController.trigger_flow_skip(
+            mass.streams, queue.queue_id, cast("Any", target)
+        )
+    output = first_part + b"".join([part async for part in stream])
+    assert getter.await_count == 2
+    assert len(plans) == 1
+    assert plans[0].master_limiter
+    assert plans[0].preset == preset
+    assert plans[0].tempo_ratio == ratio
+    start = len(first_part) / SAMPLE_SIZE if manual else 22
+    overlap = 1.5 if preset == "quick_cut" else 5
+    seek = 7.82 + overlap * ratio
+    log = data.flow_mode_stream_log
+    assert log[0].seconds_streamed == pytest.approx(start + overlap)
+    assert log[1].seek_position == pytest.approx(seek)
+    assert log[1].seconds_streamed == pytest.approx(40 - seek)
+    assert len(output) == round((start + overlap + 40 - seek) * SAMPLE_SIZE)
+    assert first.streamdetails.duration == target.streamdetails.duration == 40
+    mixed = np.frombuffer(
+        output[round(start * SAMPLE_SIZE) : round((start + overlap) * SAMPLE_SIZE)], dtype="<i2"
+    )
+    assert 0 < np.max(np.abs(mixed)) <= 31131

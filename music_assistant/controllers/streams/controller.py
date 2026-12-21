@@ -151,7 +151,11 @@ from music_assistant.controllers.streams.queue_stream_requests import (
     REQUEST_QUEUE_ITEM_ID,
     QueueStreamRequests,
 )
-from music_assistant.controllers.streams.smart_fades.dj import QUICK_CUT_SECONDS, transition_preset
+from music_assistant.controllers.streams.smart_fades.dj import (
+    QUICK_CUT_SECONDS,
+    adaptive_enabled,
+    transition_preset,
+)
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
 from music_assistant.controllers.streams.source_length import (
     source_length_is_known,
@@ -418,6 +422,13 @@ class StreamsController(CoreController):
         """
         if not queue.crossfade_enabled:
             return CrossfadeMode.DISABLED
+        if adaptive_enabled(self.mass):
+            # Keep Smart Fades enabled for analysis even with a fixed fallback.
+            return (
+                CrossfadeMode.SMART_CROSSFADE
+                if self.smart_fades_available
+                else CrossfadeMode.STANDARD_CROSSFADE
+            )
         if transition_preset(self.mass) != "standard":
             # Use a fixed overlap, independent of beat analysis.
             return CrossfadeMode.STANDARD_CROSSFADE
@@ -523,7 +534,7 @@ class StreamsController(CoreController):
             ):
                 return False
         # A quick cut must not play the rest of the configured tail before the cut.
-        quick_cut = transition_preset(self.mass) == "quick_cut"
+        quick_cut = not adaptive_enabled(self.mass) and transition_preset(self.mass) == "quick_cut"
         log.request(next_item, min(duration, QUICK_CUT_SECONDS) if quick_cut else duration)
         return True
 

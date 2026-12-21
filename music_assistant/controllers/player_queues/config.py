@@ -32,6 +32,8 @@ from music_assistant_models.enums import (
 from music_assistant.constants import (
     CONF_CROSSFADE_MODE,
     CONF_CROSSFADE_ON_SKIP,
+    CONF_DJ_ADAPTIVE_TRANSITIONS,
+    CONF_DJ_BPM_SYNC,
     CONF_DJ_INTRO_SKIP_MAX_SECONDS,
     CONF_DJ_INTRO_SKIP_MODE,
     CONF_DJ_OUTRO_TRIM_MODE,
@@ -459,6 +461,23 @@ def _crossfade_entries(mass: MusicAssistant, *, per_queue: bool) -> list[ConfigE
                     ConfigValueOption("silence"),
                     ConfigValueOption("energy_drop"),
                 ],
+                category=CATEGORY_CROSSFADE,
+            )
+        )
+        entries.append(
+            ConfigEntry(
+                key=CONF_DJ_ADAPTIVE_TRANSITIONS,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=False,
+                category=CATEGORY_CROSSFADE,
+            )
+        )
+        entries.append(
+            ConfigEntry(
+                key=CONF_DJ_BPM_SYNC,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=False,
+                depends_on=CONF_DJ_ADAPTIVE_TRANSITIONS,
                 category=CATEGORY_CROSSFADE,
             )
         )
