@@ -166,7 +166,9 @@ def test_core_config_entries_global_feature_defaults() -> None:
     assert volume_normalization.default_value == CONF_VALUE_ENABLED
     assert CONF_VALUE_GLOBAL not in {opt.value for opt in volume_normalization.options}
     # the global-only settings live only on the core schema
-    assert CONF_CROSSFADE_DURATION in by_key
+    # DJ presets use the duration even when the underlying mode is Smart Crossfade.
+    assert by_key[CONF_CROSSFADE_DURATION].depends_on is None
+    assert not by_key[CONF_CROSSFADE_DURATION].hidden
     assert CONF_SMART_SHUFFLE_SONG_RECENCY in by_key
     pause_timeout = by_key[CONF_PAUSE_TIMEOUT]
     assert pause_timeout.default_value == 30

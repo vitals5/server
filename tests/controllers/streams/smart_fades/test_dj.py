@@ -33,7 +33,8 @@ def test_graph(preset: str) -> None:
     if preset == "club_bass_swap":
         assert "amix=inputs=4" in graph
         assert graph.count("pass=f=250") == 4
-        assert "afade=t=in:st=1:d=1:curve=qsin" in graph
+        assert "afade=t=out:st=0:d=2:curve=hsin[bass_a]" in graph
+        assert "afade=t=in:st=0:d=2:curve=hsin[bass_b]" in graph
         assert build_dj_crossfade_filter(0.49, preset) == build_dj_crossfade_filter(
             0.49, "standard"
         )
@@ -87,3 +88,29 @@ async def test_nonzero_exit_replays_overlap_once(
     monkeypatch.setattr(fades, "build_dj_crossfade_filter", lambda *_: "unknown_dj_filter")
     assert await mix("echo_out") == original
     assert "using standard crossfade" in caplog.text
+
+
+@pytest.mark.parametrize("seconds", [3, 8, 15])
+async def test_bass_swap_follows_full_overlap(seconds: int) -> None:
+    """Isolate each bass line in one channel and measure the real FFmpeg envelope."""
+    fmt = AudioFormat(
+        content_type=ContentType.PCM_F32LE, sample_rate=8000, bit_depth=32, channels=2
+    )
+    frames = fmt.sample_rate * seconds
+    tone = 0.3 * np.sin(2 * np.pi * 50 * np.arange(frames) / fmt.sample_rate)
+    stereo = np.column_stack((tone, np.zeros_like(tone))).astype("<f4")
+    a, b = stereo.tobytes(), stereo[:, ::-1].tobytes()
+    fade = StandardCrossFade(logging.getLogger(__name__), seconds, preset="club_bass_swap")
+    fade.build(len(a), len(b), fmt)
+    output = b"".join([part async for part in fade.apply(a, b, fmt)])
+    assert len(output) == len(a)
+    samples = np.frombuffer(output, dtype="<f4").reshape(-1, 2)
+    for position in (0.25, 0.5, 0.75):
+        center = round(frames * position)
+        # 80 ms contains four cycles of the 50 Hz tone.
+        window = samples[center - 320 : center + 320]
+        gain = np.sqrt(np.mean(window**2, axis=0))
+        incoming = np.sin(np.pi * position / 2) ** 2
+        assert gain.sum() == pytest.approx(0.3 / np.sqrt(2), rel=0.06)
+        assert gain[1] / gain.sum() == pytest.approx(incoming, abs=0.025)
+    assert fade.preset == "club_bass_swap"

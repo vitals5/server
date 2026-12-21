@@ -37,8 +37,8 @@
       "description": "Each queue's player controls can still turn it on or off individually. A player whose playback method can not crossfade plays without it."
     },
     "crossfade_duration": {
-      "label": "Standard crossfade duration (seconds)",
-      "description": "How long the standard crossfade overlaps the end of one track with the start of the next."
+      "label": "Crossfade duration (seconds)",
+      "description": "Sets the overlap for standard crossfade and DJ presets. Club bass swap blends both bass tracks over the full duration. Quick cut is capped at 1.5 seconds. Smart crossfade chooses its own timing."
     },
     "dj_transition_preset": {
       "label": "Transition preset",
