@@ -114,3 +114,17 @@ async def test_bass_swap_follows_full_overlap(seconds: int) -> None:
         assert gain.sum() == pytest.approx(0.3 / np.sqrt(2), rel=0.06)
         assert gain[1] / gain.sum() == pytest.approx(incoming, abs=0.025)
     assert fade.preset == "club_bass_swap"
+
+
+async def test_bass_swap_keeps_the_crossover_frequency() -> None:
+    """The bass and treble of a single tone must add back together at 250 Hz."""
+    t = np.arange(PCM.sample_rate * 3) / PCM.sample_rate
+    signal = np.repeat(0.3 * np.sin(2 * np.pi * 250 * t), 2).astype("<f4")
+    pcm = signal.tobytes()
+    fade = StandardCrossFade(logging.getLogger(__name__), 3, preset="club_bass_swap")
+    fade.build(len(pcm), len(pcm), PCM)
+    output = b"".join([part async for part in fade.apply(pcm, pcm, PCM)])
+    samples = np.frombuffer(output, dtype="<f4")
+    assert len(samples) == len(signal)
+    assert np.std(samples) == pytest.approx(np.std(signal), rel=0.03)
+    assert fade.preset == "club_bass_swap"
