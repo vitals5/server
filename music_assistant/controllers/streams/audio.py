@@ -126,6 +126,7 @@ from music_assistant.controllers.streams.constants import (
     UNPLAYABLE_TRACK_MATCH_TIMEOUT,
     VOICE_OVER_RAMP,
     BufferMode,
+    flow_limiter_enabled,
     get_standard_crossfade_duration,
 )
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
@@ -2911,6 +2912,9 @@ class StreamsAudio:
                             preset=transition_preset(self.mass),
                         )
                         build_seconds = asyncio.get_event_loop().time() - build_started
+                        # Limit the mix before conversion back to integer PCM can clip it.
+                        if flow_limiter_enabled(self.mass):
+                            crossfade_smart_fade.master_limiter = True
                         timing_info = crossfade_smart_fade.timing_info
                         applied_mode = applied_crossfade_mode(crossfade_smart_fade, transition_mode)
                         if isinstance(crossfade_smart_fade, StandardCrossFade):

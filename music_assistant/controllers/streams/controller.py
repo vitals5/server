@@ -97,11 +97,13 @@ from music_assistant.controllers.streams.constants import (
     DEFAULT_PORT,
     DEFAULT_VOLUME_NORMALIZATION_MODE,
     FILE_HEAD_START,
+    FLOW_MASTER_LIMITER,
     ICY_WRITE_SIZE,
     OUTCOME_ONLY_NORMALIZATION_MODES,
     STREAM_HEAD_START,
     BufferSize,
     PacingProfile,
+    flow_limiter_enabled,
     get_available_buffer_sizes,
     get_standard_crossfade_duration,
     output_pacing_args,
@@ -3171,6 +3173,14 @@ class StreamsController(CoreController):
         flow_stream = self._flow_audio_input(
             queue, start_queue_item, pcm_format, mix_overlay, session_id
         )
+        # Direct PCM consumers bypass the HTTP and HLS player encoder.
+        if flow_limiter_enabled(self.mass):
+            flow_stream = get_ffmpeg_stream(
+                audio_input=flow_stream,
+                input_format=pcm_format,
+                output_format=pcm_format,
+                filter_params=[FLOW_MASTER_LIMITER],
+            )
         return self._count_as_output_stream(flow_stream)
 
     def _queue_item_pcm(
@@ -3401,11 +3411,15 @@ class StreamsController(CoreController):
             session_id=session_id,
             queue_item_id=queue_item_id,
         )
+        # Only queue flows have no item id. Keep the cached DSP plan unchanged.
+        filters = output_plan.filter_params
+        if queue_item_id is None and flow_limiter_enabled(self.mass):
+            filters = [*filters, FLOW_MASTER_LIMITER]
         return get_ffmpeg_stream(
             audio_input=audio_input,
             input_format=pcm_format,
             output_format=encode_format or output_format,
-            filter_params=output_plan.filter_params,
+            filter_params=filters,
             chunk_size=chunk_size,
             extra_input_args=pacing_args,
             extra_output_args=encoder_args,

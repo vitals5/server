@@ -34,6 +34,7 @@ from music_assistant.constants import (
     CONF_CROSSFADE_ON_SKIP,
     CONF_DJ_TRANSITION_PRESET,
     CONF_ENTRY_CROSSFADE_DURATION,
+    CONF_FLOW_MASTER_LIMITER,
     CONF_PLAYER_QUEUES,
     CONF_VALUE_DISABLED,
     CONF_VALUE_ENABLED,
@@ -457,6 +458,14 @@ def _crossfade_entries(mass: MusicAssistant, *, per_queue: bool) -> list[ConfigE
                     ConfigValueOption("quick_cut"),
                     ConfigValueOption("echo_out"),
                 ],
+                category=CATEGORY_CROSSFADE,
+            )
+        )
+        entries.append(
+            ConfigEntry(
+                key=CONF_FLOW_MASTER_LIMITER,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=False,
                 category=CATEGORY_CROSSFADE,
             )
         )

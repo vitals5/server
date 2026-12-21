@@ -10,6 +10,7 @@ from music_assistant_models.enums import ContentType, MediaType, VolumeNormaliza
 from music_assistant.constants import (
     CONF_CROSSFADE_DURATION,
     CONF_ENTRY_CROSSFADE_DURATION,
+    CONF_FLOW_MASTER_LIMITER,
     CONF_PLAYER_QUEUES,
     DB_TABLE_AUDIO_ANALYSIS,
     DB_TABLE_AUDIO_ANALYSIS_FAILURES,
@@ -304,6 +305,18 @@ def get_available_buffer_sizes() -> list[BufferSize]:
     if meets_memory_target(TOTAL_SYSTEM_MEMORY_GB, MAXIMUM_MIN_RAM_GB):
         sizes.append(BufferSize.MAXIMUM)
     return sizes
+
+
+# Compensate lookahead so a finite crossfade keeps its exact sample count.
+FLOW_MASTER_LIMITER: Final = "alimiter=limit=0.95:attack=5:release=50:level=disabled:latency=true"
+
+
+def flow_limiter_enabled(mass: MusicAssistant) -> bool:
+    """Return whether continuous playback should limit peaks."""
+    return (
+        mass.config.get_raw_core_config_value(CONF_PLAYER_QUEUES, CONF_FLOW_MASTER_LIMITER, False)
+        is True
+    )
 
 
 def get_standard_crossfade_duration(mass: MusicAssistant) -> int:
