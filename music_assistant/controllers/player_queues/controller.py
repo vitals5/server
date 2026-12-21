@@ -2657,7 +2657,7 @@ class PlayerQueuesController(
     async def flow_transition(
         self,
         queue_id: str,
-        source_queue_item_id: str,
+        source_item_id: str,
         queue_item_id: str,
         seek_position: int = 0,
     ) -> dict[str, str]:
@@ -2669,7 +2669,7 @@ class PlayerQueuesController(
         provider will deliver the incoming audio in time.
 
         :param queue_id: The playing queue.
-        :param source_queue_item_id: The item the caller expects to mix out of.
+        :param source_item_id: The item the caller expects to mix out of.
         :param queue_item_id: The item to mix into.
         :param seek_position: Incoming cue in whole seconds, or zero for the normal start.
         """
@@ -2677,7 +2677,7 @@ class PlayerQueuesController(
         data = self.queue_data_or_none(queue_id)
         if data is None or not isinstance(log := data.flow_mode_stream_log, FlowLog):
             return {"status": "not_ready"}
-        if reason := self._transition_blocker(data, log, source_queue_item_id, queue_item_id):
+        if reason := self._transition_blocker(data, log, source_item_id, queue_item_id):
             return {"status": reason}
         item = self.get_item(queue_id, queue_item_id)
         if item is None or item.media_type != MediaType.TRACK or not item.available:
@@ -2694,7 +2694,7 @@ class PlayerQueuesController(
             log.resolving_transition = False
 
         # Resolving a provider may outlive a seek, a queue edit or a natural fade.
-        if reason := self._transition_blocker(data, log, source_queue_item_id, queue_item_id):
+        if reason := self._transition_blocker(data, log, source_item_id, queue_item_id):
             return {"status": reason}
         index = self.index_by_id(queue_id, queue_item_id)
         if index is None or data.items[index] is not item or not item.available:

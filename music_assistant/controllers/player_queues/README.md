@@ -994,7 +994,7 @@ restarts a playing queue. Changing it globally leaves ongoing sessions running a
 method at the next playback start. Disabling it restores the stored protocol preference.
 
 Clients that need a transition without a player restart can send
-`player_queues/flow_transition` with `queue_id`, `source_queue_item_id` (the audible
+`player_queues/flow_transition` with `queue_id`, `source_item_id` (the audible
 item), `queue_item_id` (the target) and an optional `seek_position` in whole seconds.
 This explicit boundary can mix different tracks on one album. It leaves the automatic
 album policy and normal transport commands unchanged. Close any preview before sending
