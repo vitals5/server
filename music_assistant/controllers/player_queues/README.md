@@ -949,7 +949,7 @@ the global value.
 | `autoplay_playlist` | global and per queue | none | `autoplay.py`, from the level the mode comes from |
 | `crossfade_enabled` | global | off | `controller.py`, for a queue without a pinned override |
 | `crossfade_mode` | global and per queue | smart crossfade when available, else standard | the Streams Controller |
-| `dj_intro_skip_mode` | global | `off` | Skip quiet openings or choose `drum_beat` to seek three regularly spaced percussion hits on incoming tracks in continuous playback. Keep 200 ms before the first hit, or the audible intro if no rhythm is confirmed. |
+| `dj_intro_skip_mode` | global | `off` | Skip quiet openings or choose `drum_beat` to find four consecutive kick or snare-like attacks at a steady tempo in continuous playback. The scanner checks bass decay and pitch movement or sustained broadband noise to reject rhythmic melodies and clicks. Keep 200 ms before the first hit, or the audible intro if no rhythm is confirmed. |
 | `dj_intro_skip_max_seconds` | global | `20` | Scan 5 to 45 seconds at most, capped at one quarter of the track. |
 | `crossfade_duration` | global | 8 seconds (3-15) | the Streams Controller, for a standard crossfade |
 | `volume_normalization` | global and per queue | on | the Streams Controller |

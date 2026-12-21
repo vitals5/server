@@ -241,3 +241,50 @@ async def test_drum_mode_ignores_stationary_noise() -> None:
     output = b"".join([part async for part in scan.trim_intro_pcm(_parts(data), fmt)])
     assert scan.skipped_seconds == 0
     assert output == data
+
+
+def _rhythmic_intro(kind: str) -> bytes:
+    """Regular note attacks and clicks that have a tempo but no drum track."""
+    rate = PCM.sample_rate
+    signal = np.zeros(10 * rate)
+    phase = np.arange(rate // 3) / rate
+    for i in range(10):
+        if kind == "click":
+            note = np.zeros_like(phase)
+            note[:4] = 0.6
+        elif kind == "bass":
+            note = 0.5 * np.sin(2 * np.pi * 110 * phase) * np.exp(-14 * phase)
+        else:
+            fundamental = (220, 330, 440, 275)[i % 4]
+            note = sum(
+                0.25 * np.sin(2 * np.pi * fundamental * n * phase) / n for n in range(1, 13)
+            ) * np.exp(-10 * phase)
+        start = round((0.6 + i * 0.5) * rate)
+        signal[start : start + len(note)] = note
+    return (np.repeat(signal, 2) * 32767).astype("<i2").tobytes()
+
+
+@pytest.mark.parametrize("kind", ["bass", "arpeggio", "click"])
+@pytest.mark.parametrize("drums", ["kick", "snare", "none"])
+async def test_drum_mode_rejects_regular_notes_before_the_drums(kind: str, drums: str) -> None:
+    """Keep the first audible note on fallback, or skip all the way to a confirmed pattern."""
+    data = _rhythmic_intro(kind)
+    if drums != "none":
+        hits = [6.11, 6.61, 7.11, 7.61]
+        rhythm = _drums(hits, snare=drums == "snare")
+        split = 6 * PCM.pcm_sample_size
+        data = data[:split] + rhythm[split:]
+    scan = IntroScan(None, 10)
+    output = b"".join([part async for part in scan.trim_intro_pcm(_parts(data), PCM)])
+    expected = 0.6 if drums == "none" else 5.91
+    assert scan.skipped_seconds == pytest.approx(expected, abs=0.04)
+    assert output == data[round(scan.skipped_seconds * PCM.pcm_sample_size) :]
+
+
+@pytest.mark.parametrize("hits", [[1, 1.5, 2], [1, 1.5, 2, 2.8], [1, 1.5, 1.7, 2, 2.5]])
+async def test_drum_mode_requires_a_continuous_pattern(hits: list[float]) -> None:
+    """Three hits or a regular subset of an irregular fill do not confirm a drum groove."""
+    data = _drums(hits)
+    scan = IntroScan(None, 10)
+    assert b"".join([part async for part in scan.trim_intro_pcm(_parts(data), PCM)]) == data
+    assert scan.skipped_seconds == 0

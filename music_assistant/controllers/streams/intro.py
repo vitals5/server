@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import logging
 import math
 import time
 from collections.abc import AsyncGenerator
@@ -17,6 +18,7 @@ from music_assistant.constants import (
     CONF_DJ_INTRO_SKIP_MAX_SECONDS,
     CONF_DJ_INTRO_SKIP_MODE,
     CONF_PLAYER_QUEUES,
+    MASS_LOGGER_NAME,
 )
 from music_assistant.controllers.streams.drum_beat import DrumBeatDetector
 
@@ -27,6 +29,8 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
     from music_assistant.mass import MusicAssistant
+
+LOGGER = logging.getLogger(f"{MASS_LOGGER_NAME}.streams.intro")
 
 # Drum mode looks for rhythmic attacks instead of a sustained level.
 _THRESHOLDS = {"silence": -40, "quiet_intro": -22, "aggressive": -16, "drum_beat": None}
@@ -109,6 +113,20 @@ class IntroScan:
                         break
                 cut = scanner.cut_bytes
                 self.skipped_seconds = cut / pcm_format.pcm_sample_size * self.speed
+                if scanner.drums is not None:
+                    if scanner.beat is None:
+                        LOGGER.debug(
+                            "No drum pattern confirmed in %.1f s (%s), using audible start at %.2f s",
+                            scanner.count / 10 * self.speed,
+                            "timeout" if time.monotonic() >= deadline else "scan ended",
+                            self.skipped_seconds,
+                        )
+                    else:
+                        LOGGER.debug(
+                            "Drum pattern starts at %.2f s, keeping audio from %.2f s",
+                            scanner.beat * self.speed,
+                            self.skipped_seconds,
+                        )
                 # Avoid copying a whole quiet track intro into one large output chunk.
                 chunk_size = pcm_format.pcm_sample_size
                 for pos in range(cut, len(buffer), chunk_size):
