@@ -1,0 +1,111 @@
+name: Build & Publish HA Add-on Image
+
+on:
+  push:
+    branches:
+      - build/ha-party-edition
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ha-addon-publication
+  cancel-in-progress: false
+
+env:
+  IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/music-assistant-server
+
+jobs:
+  build-and-bump:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Server Fork
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Generate version and build the server wheel
+        id: vars
+        run: |
+          echo "version=$(date -u +'%Y.%m.%d')-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          wheel_version="0.0.0.dev${GITHUB_RUN_NUMBER}"
+          echo "wheel_version=$wheel_version" >> "$GITHUB_OUTPUT"
+          sed -i "s/^version = \"0.0.0\"/version = \"$wheel_version\"/" pyproject.toml
+          python -m pip install build
+          python -m build --wheel
+          wheel="dist/music_assistant-${wheel_version}-py3-none-any.whl"
+          test -s "$wheel"
+          echo "sha256=$(sha256sum "$wheel" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+        with:
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push both architectures
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            MASS_VERSION=${{ steps.vars.outputs.wheel_version }}
+            MASS_REVISION=${{ github.sha }}
+            MASS_WHEEL_SHA256=${{ steps.vars.outputs.sha256 }}
+            BUILDKIT_SYNTAX=mirror.gcr.io/docker/dockerfile:1
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            io.hass.version=${{ steps.vars.outputs.version }}
+          tags: |
+            ${{ env.IMAGE_NAME }}:${{ steps.vars.outputs.version }}
+            ${{ env.IMAGE_NAME }}:latest
+
+      - name: Check add-on repository access
+        id: access
+        env:
+          ADDON_REPO_PAT: ${{ secrets.ADDON_REPO_PAT }}
+        run: |
+          if [ -z "$ADDON_REPO_PAT" ]; then
+            echo "::warning::Image published. Set ADDON_REPO_PAT and rerun to publish the add-on version."
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout Add-on Repo
+        if: steps.access.outputs.enabled == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/ha-music-assistant-fork
+          ref: main
+          token: ${{ secrets.ADDON_REPO_PAT }}
+          path: addon-repo
+
+      - name: Publish add-on version
+        if: steps.access.outputs.enabled == 'true'
+        working-directory: addon-repo
+        env:
+          VERSION: ${{ steps.vars.outputs.version }}
+        run: |
+          config=music_assistant_fork/config.yaml
+          grep -q '^version: ' "$config"
+          sed -i "s/^version: .*/version: \"$VERSION\"/" "$config"
+          git diff --quiet -- "$config" && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git commit -m "Bump version to $VERSION" -- "$config"
+          git push origin HEAD:main
