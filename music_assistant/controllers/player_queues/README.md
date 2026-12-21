@@ -950,6 +950,7 @@ the global value.
 | `crossfade_enabled` | global | off | `controller.py`, for a queue without a pinned override |
 | `crossfade_mode` | global and per queue | smart crossfade when available, else standard | the Streams Controller |
 | `crossfade_duration` | global | 8 seconds (3-15) | the Streams Controller, for a standard crossfade |
+| `crossfade_on_skip` | global and per queue | off globally, inherited per queue | Select a continuous stream automatically where supported. With crossfade enabled, manual changes use the standard overlap. Player buffering can delay them by several seconds. |
 | `volume_normalization` | global and per queue | on | the Streams Controller |
 | `pause_timeout` | global | 30 seconds (30-240) | `controller.py`, the pause watcher |
 
@@ -978,6 +979,11 @@ The on/off state of Autoplay and crossfade per queue is no config entry but a ru
 (`player_queues/autoplay`, `player_queues/crossfade`) saved with the queue; a queue that pinned none
 follows the global setting. A per-queue change of the crossfade mode or of volume normalization
 restarts that queue's playback; a global change applies from the next track.
+
+The skip crossfade toggle follows the global boolean until a queue saves an override. The
+playback owner's queue controls the effective method for a group. Changing the toggle locally
+restarts a playing queue. Changing it globally leaves ongoing sessions running and applies the
+method at the next playback start. Disabling it restores the stored protocol preference.
 
 Crossfade (switched per queue through `player_queues/crossfade`, with the global default as the
 fallback) and the audio overlay (`player_queues/overlay`) follow the playback method of the protocol

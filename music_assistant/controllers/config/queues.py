@@ -13,7 +13,7 @@ from music_assistant_models.config_entries import (
 )
 from music_assistant_models.enums import PlaybackState
 
-from music_assistant.constants import CONF_PLAYER_QUEUES, CONF_VALUE_GLOBAL
+from music_assistant.constants import CONF_CROSSFADE_ON_SKIP, CONF_PLAYER_QUEUES, CONF_VALUE_GLOBAL
 from music_assistant.controllers.config.constants import (
     PLAYER_QUEUE_CONFIG_OWNER,
     _ConfigValueT,
@@ -155,6 +155,8 @@ class PlayerQueueConfigMixin:
         if changed_keys and (queue := self.mass.player_queues.get(queue_id)):
             # refresh derived queue state (e.g. the effective smart-fades indicator) and notify
             # clients so they don't see a stale value until the next unrelated queue update
+            if f"values/{CONF_CROSSFADE_ON_SKIP}" in changed_keys:
+                queue.crossfade_available = self.mass.player_queues.crossfade_available(queue_id)
             queue.smart_fades_active = self.mass.streams.is_smart_fades_active(queue)
             queue.smart_shuffle_active = self.mass.player_queues.is_smart_shuffle_active(queue)
             self.mass.player_queues.signal_update(queue_id)

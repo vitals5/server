@@ -59,6 +59,7 @@ from music_assistant.constants import (
     ATTR_ANNOUNCEMENT_IN_PROGRESS,
     ATTR_DEVICE_PLAYBACK_STATE,
     ATTR_PLAY_ACTION_IN_PROGRESS,
+    CONF_CROSSFADE_ON_SKIP,
     CONF_ENTRY_PLAY_MEDIA_OVERRIDES_GROUP,
     CONF_PLAY_MEDIA_OVERRIDES_GROUP,
     CONF_PLAYER_QUEUE_IDS,
@@ -123,7 +124,9 @@ from music_assistant.controllers.player_queues.stream_end import StreamEndMixin
 from music_assistant.controllers.player_queues.stream_feeder import StreamFeederMixin
 from music_assistant.controllers.player_queues.stream_slots import StreamSlotsMixin
 from music_assistant.controllers.players.constants import SwitchedOffAction
+from music_assistant.controllers.streams.constants import get_standard_crossfade_duration
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
+from music_assistant.controllers.streams.flow_skip import FlowLog
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     has_player_access,
@@ -412,6 +415,8 @@ class PlayerQueuesController(
         for queue_data in self._queue_data.values():
             queue = queue_data.queue
             self._resolve_default_toggles(queue_data)
+            if f"values/{CONF_CROSSFADE_ON_SKIP}" in changed_keys:
+                queue.crossfade_available = self.crossfade_available(queue.queue_id)
             queue.smart_fades_active = self.mass.streams.is_smart_fades_active(queue)
             queue.smart_shuffle_active = self.is_smart_shuffle_active(queue)
             self.signal_update(queue.queue_id)
@@ -1319,6 +1324,18 @@ class PlayerQueuesController(
         self.mass.cancel_timer(f"queue_play_index_{queue_id}")
         self._set_transitioning(queue_id, False)
         if not (queue := self.get(queue_id)):
+            return
+        if (
+            queue.flow_mode
+            and (data := self._queue_data.get(queue_id)) is not None
+            and isinstance(log := data.flow_mode_stream_log, FlowLog)
+            and log.session_id == data.session_id
+            and log.running
+            and (log.skip_event.is_set() or log.mixing_skip)
+        ):
+            # A paused decoder would hold the blend open. Stop it and resume from
+            # the saved position, as for a player without native pause.
+            await self._handle_stop(queue_id, pause=True)
             return
         queue_active = queue.active
         pauses_playback = queue.active and queue.state == PlaybackState.PLAYING
@@ -2625,6 +2642,10 @@ class PlayerQueuesController(
             return None
         return protocol
 
+    def crossfade_available(self, queue_id: str) -> bool:
+        """Return whether the effective playback method allows enabling crossfade."""
+        return self._refused_playback_protocol(queue_id, _can_crossfade) is None
+
     def check_playback_method(
         self,
         queue_id: str,
@@ -2893,6 +2914,9 @@ class PlayerQueuesController(
         if not (queue_data := self._queue_data.get(queue_id)):
             raise PlayerUnavailableError(f"Queue {self.player_id_for(queue_id)} is not available")
         session_id = queue_data.session_id
+        log = queue_data.flow_mode_stream_log
+        if isinstance(log, FlowLog) and log.session_id == session_id and log.running:
+            await log.abort_skip()
         halts_playback = False
         if (queue := self.get(queue_id)) and queue.active:
             if queue.state == PlaybackState.PLAYING:
@@ -3562,6 +3586,53 @@ class PlayerQueuesController(
         with self.mass.players.without_member_power_on():
             await self.play_index(queue_id, index)
 
+    def _can_skip_in_flow(self, queue: PlayerQueue) -> bool:
+        """Check the live player and queue settings before disturbing playback."""
+        if not (
+            queue.active
+            and queue.flow_mode
+            and queue.state == PlaybackState.PLAYING
+            and queue.crossfade_enabled
+            and self.mass.config.get_effective_player_queue_config_value(
+                queue.queue_id, CONF_CROSSFADE_ON_SKIP, False
+            )
+            is True
+            and get_standard_crossfade_duration(self.mass) > 0
+        ):
+            return False
+        player = self.mass.players.get_player(self.player_id_for(queue.queue_id))
+        return (
+            player is not None
+            and player.playback_state == PlaybackState.PLAYING
+            and not player.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS)
+        )
+
+    async def _try_flow_skip(self, data: PlayerQueueData, index: int) -> bool:
+        """Select a playable target without rotating the session or resetting the flow clock."""
+        queue = data.queue
+        queue_id = queue.queue_id
+        if not self._can_skip_in_flow(queue):
+            return False
+        item = self.get_item(queue_id, index)
+        if item is None or item.media_type != MediaType.TRACK or not item.available:
+            return False
+        # Revalidate cached provider URLs and playback access on a jump back.
+        # Resolving the item currently being read would change its live seek offset.
+        log = data.flow_mode_stream_log
+        if not isinstance(log, FlowLog) or item is not log.current:
+            try:
+                await self._load_item(item)
+            except MusicAssistantError as err:
+                self.logger.warning("Cannot resolve skip to %s: %s", item.name, err)
+                return False
+        if not await self.mass.streams.trigger_flow_skip(queue_id, item):
+            return False
+        self.mass.cancel_task(f"prepare_next_audio_buffer_{queue_id}")
+        self._make_start_item_current(queue_id, data, index, item, 0)
+        queue.next_item = self.get_next_item(queue_id, index)
+        self.signal_update(queue_id)
+        return True
+
     async def _play_index(
         self,
         queue_id: str,
@@ -3599,6 +3670,12 @@ class PlayerQueuesController(
                     raise InvalidDataError(f"Item {index} not found in queue")
                 index = temp_index
             # At this point index is guaranteed to be int
+            if (
+                seek_position is None
+                and not fade_in
+                and await self._try_flow_skip(queue_data, index)
+            ):
+                return
             self._reset_load_state(queue_id, queue_data, index, seek_position)
             target_player = self.mass.players.get_player(self.player_id_for(queue_id))
             if target_player is None:
@@ -3998,7 +4075,7 @@ class PlayerQueuesController(
         """
         if (queue_data := self._queue_data.get(queue_id)) is None:
             return
-        available = self._refused_playback_protocol(queue_id, _can_crossfade) is None
+        available = self.crossfade_available(queue_id)
         if queue_data.queue.crossfade_available != available:
             queue_data.queue.crossfade_available = available
             self.signal_update(queue_id)

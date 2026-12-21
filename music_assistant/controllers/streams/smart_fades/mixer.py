@@ -55,6 +55,8 @@ class SmartFadesMixer:
         mode: CrossfadeMode,
         fade_out_data: bytes,
         fade_in_bytes_len: int,
+        *,
+        manual_skip: bool = False,
     ) -> SmartFade:
         """
         Pick the SmartFade implementation, prime its filters, and return it.
@@ -71,7 +73,14 @@ class SmartFadesMixer:
         :param mode: Smart fades mode (SMART_CROSSFADE, STANDARD_CROSSFADE or VOICE_OVER).
         :param fade_out_data: PCM buffer of the outgoing track's tail.
         :param fade_in_bytes_len: Expected length in bytes of the fade-in input.
+        :param manual_skip: Blend an arbitrary cut without trimming a natural track ending.
         """
+        if manual_skip:
+            # The normal silence detector discards the final 200 ms unconditionally.
+            # At a manual cut these are live samples, possibly the entire remaining tail.
+            fade = StandardCrossFade(self.logger, standard_crossfade_duration)
+            fade.build(len(fade_out_data), fade_in_bytes_len, pcm_format)
+            return fade
         if mode == CrossfadeMode.VOICE_OVER:
             # a declared transition: played as declared, never planned or degraded
             voice_over = VoiceOverFade(logger=self.logger)

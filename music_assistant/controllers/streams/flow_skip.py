@@ -1,0 +1,78 @@
+"""Playback log and manual transitions owned by a single flow producer."""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import aclosing
+from typing import TYPE_CHECKING
+
+from music_assistant_models.player_queue import PlayLogEntry
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
+    from music_assistant_models.queue_item import QueueItem
+
+
+class FlowLog(list[PlayLogEntry]):
+    """Keep control of a flow stream with its log, including when a player probes twice."""
+
+    def __init__(self, session_id: str | None) -> None:
+        """Create an empty log for one playback session."""
+        super().__init__()
+        self.session_id = session_id
+        self.running = True
+        self.current: QueueItem | None = None
+        self.skip_event = asyncio.Event()
+        self.target: QueueItem | None = None
+        self.skip_duration = 0
+        self.mixing_skip = False
+        self._stream: AsyncGenerator[bytes] | None = None
+        self._reader: asyncio.Task[object] | None = None
+        self._closed = asyncio.Event()
+
+    def request(self, target: QueueItem, duration: int) -> None:
+        """Replace an unconsumed request without starting a second producer."""
+        self.skip_duration = duration
+        self.target = target
+        self.skip_event.set()
+
+    def take_target(self) -> QueueItem | None:
+        """Commit to the incoming track. Further requests apply to its own tail."""
+        target, self.target = self.target, None
+        self.skip_event.clear()
+        self.mixing_skip = target is not None
+        return target
+
+    async def abort_skip(self) -> bool:
+        """Close a suspended transition or interrupt the read currently feeding it."""
+        if not (self.skip_event.is_set() or self.mixing_skip) or self._stream is None:
+            return False
+        if self._reader is None:
+            await self._stream.aclose()
+        elif self._reader is not asyncio.current_task():
+            self._reader.cancel()
+            await self._closed.wait()
+        return True
+
+    async def read(self, stream: AsyncGenerator[bytes]) -> AsyncGenerator[bytes]:
+        """Track the reader only during a pull, never while the consumer owns the chunk."""
+        self._stream = stream
+        try:
+            async with aclosing(stream):
+                while True:
+                    self._reader = asyncio.current_task()
+                    try:
+                        chunk = await anext(stream)
+                    except StopAsyncIteration:
+                        return
+                    finally:
+                        self._reader = None
+                    yield chunk
+        finally:
+            self._stream = None
+            self.skip_event.clear()
+            self.mixing_skip = False
+            self.current = self.target = None
+            self.running = False
+            self._closed.set()

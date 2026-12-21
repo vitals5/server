@@ -11,6 +11,7 @@ from music_assistant_models.config_entries import ConfigEntry, PlayerQueueConfig
 from music_assistant_models.enums import ConfigEntryType
 
 from music_assistant.constants import (
+    CONF_CROSSFADE_ON_SKIP,
     CONF_ENTRY_CROSSFADE_DURATION,
     CONF_PLAYER_QUEUES,
 )
@@ -162,3 +163,34 @@ async def test_core_config_get_populates_playlist_options(
     # the config the server reads itself does no library lookup
     internal = await mass.config.get_core_config(CONF_PLAYER_QUEUES)
     assert internal.values[CONF_AUTOPLAY_PLAYLIST].options == []
+
+
+async def test_skip_crossfade_inherits_the_global_boolean_and_preserves_overrides(
+    mass: MusicAssistant,
+) -> None:
+    """The settings API and playback agree on inherited, pinned and cleared choices."""
+    key = CONF_CROSSFADE_ON_SKIP
+    config = mass.config
+    queue_id = "skip-test"
+    core = await config.get_core_config_for_api(CONF_PLAYER_QUEUES)
+    entry = core.values[key]
+    assert entry.type == ConfigEntryType.BOOLEAN
+    assert entry.category == "crossfade"
+    assert entry.default_value is False
+    assert not entry.requires_reload
+    await config.save_core_config(CONF_PLAYER_QUEUES, {key: True})
+    queue = await config.get_player_queue_config_for_api(queue_id)
+    assert queue.values[key].default_value is True
+    assert queue.values[key].requires_reload
+    assert config.get_effective_player_queue_config_value(queue_id, key) is True
+
+    await config.save_player_queue_config(queue_id, {key: False})
+    assert config.get_effective_player_queue_config_value(queue_id, key) is False
+    assert config.get_effective_player_queue_config_value("another", key) is True
+    await config.save_player_queue_config(queue_id, {key: None})
+    assert config.get_effective_player_queue_config_value(queue_id, key) is True
+
+    await config.save_core_config(CONF_PLAYER_QUEUES, {key: False})
+    await config.save_player_queue_config(queue_id, {key: True})
+    assert config.get_effective_player_queue_config_value(queue_id, key) is True
+    assert config.get_effective_player_queue_config_value("another", key) is False

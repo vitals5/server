@@ -49,6 +49,7 @@ from propcache import under_cached_property as cached_property
 
 from music_assistant.constants import (
     CONF_CACHED_ARP_MAC,
+    CONF_CROSSFADE_ON_SKIP,
     CONF_ENTRY_SAMPLE_RATES,
     CONF_LIVE_SOURCE_PLAYBACK_QUALITY,
     CONF_PLAYBACK_METHOD,
@@ -255,6 +256,8 @@ class PlayerProtocol(ABC):
     # Set this on players that may stop at the end of an item instead of playing the next one.
     _attr_end_of_item_advance_delay: float | None = None
 
+    _player: Player | None = None
+
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """Warn once about a protocol class that overrides the deprecated `requires_flow_mode`."""
         super().__init_subclass__(**kwargs)
@@ -284,7 +287,6 @@ class PlayerProtocol(ABC):
         self._cache: dict[str, Any] = {}  # storage dict for cached properties
         self._protocol_id = protocol_id
         self._provider = provider
-        self._player: Player | None = None
         self._config = self.mass.config.get_base_protocol_config(protocol_id, self.provider_id)
         self._extra_attributes: dict[str, Any] = {}
         self._reported_mac: str | None = None
@@ -625,7 +627,21 @@ class PlayerProtocol(ABC):
     @property
     @final
     def playback_method(self) -> PlaybackMethod:
-        """Return the playback method the player plays a queue with, from its setting."""
+        """Return the effective playback method for the playback owner's queue."""
+        # Override the method only while the playback owner's queue requests skip fades.
+        # Keeping the stored method intact restores it when the opt-in is cleared.
+        if (player := self.player) is not None:
+            mass = player.mass
+            owner = mass.players.get_playback_owner(player)
+            queue_id = mass.player_queues.queue_id_for(owner.player_id)
+            if (
+                mass.config.get_effective_player_queue_config_value(
+                    queue_id, CONF_CROSSFADE_ON_SKIP, False
+                )
+                is True
+                and PlaybackMethod.CONTINUOUS in self.playback_methods
+            ):
+                return PlaybackMethod.CONTINUOUS
         conf_method = self._config.get_value(CONF_PLAYBACK_METHOD)
         # a stored method the protocol does not offer now falls back to the default
         if isinstance(conf_method, str) and conf_method in self.playback_methods:

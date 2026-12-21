@@ -119,6 +119,7 @@ from music_assistant.controllers.streams.file_stream import (
     parse_range,
     player_hangs_up,
 )
+from music_assistant.controllers.streams.flow_skip import FlowLog
 from music_assistant.controllers.streams.hls_stream import (
     HLS_CODECS,
     INIT_SEGMENT_NAME,
@@ -483,6 +484,40 @@ class StreamsController(CoreController):
         :param queue_id: Queue to check.
         """
         return queue_id in self._boundary_mix_owners
+
+    async def trigger_flow_skip(self, queue_id: str, next_item: QueueItem) -> bool:
+        """Request a manual transition from the producer of this queue's live log."""
+        data = self.mass.player_queues.queue_data_or_none(queue_id)
+        if data is None or not isinstance(log := data.flow_mode_stream_log, FlowLog):
+            return False
+        current = log.current
+        duration = get_standard_crossfade_duration(self.mass)
+        mode = self.get_crossfade_mode(data.queue)
+        if (
+            not log.running
+            or not data.session_id
+            or data.session_id != log.session_id
+            or current is None
+            or duration <= 0
+            or mode == CrossfadeMode.DISABLED
+            or not self.audio.crossfade_allowed(
+                current, mode, flow_mode=True, next_queue_item=next_item
+            )
+        ):
+            return False
+        for item in (current, next_item):
+            details = item.streamdetails
+            if (
+                item.queue_id != queue_id
+                or item.media_type != MediaType.TRACK
+                or details is None
+                or not (details.duration or item.duration)
+                or details.tail_overlap is not None
+                or details.stream_error
+            ):
+                return False
+        log.request(next_item, duration)
+        return True
 
     def flow_stream_blends_items(self, queue: PlayerQueue, start_queue_item: QueueItem) -> bool:
         """

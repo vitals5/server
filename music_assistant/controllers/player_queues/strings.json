@@ -36,6 +36,10 @@
       "label": "Enable crossfade by default",
       "description": "Each queue's player controls can still turn it on or off individually. A player whose playback method can not crossfade plays without it."
     },
+    "crossfade_on_skip": {
+      "label": "Crossfade on skip",
+      "description": "Automatically use Continuous stream (Flow Mode) on supported players. Enable crossfade to blend manual track changes using the standard duration. Player buffering can delay a skip by several seconds. The global setting applies at the next playback start unless the queue has its own setting."
+    },
     "crossfade_duration": {
       "label": "Standard crossfade duration (seconds)",
       "description": "How long the standard crossfade overlaps the end of one track with the start of the next."
