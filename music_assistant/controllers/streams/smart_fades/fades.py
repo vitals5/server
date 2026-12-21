@@ -13,6 +13,11 @@ from typing import TYPE_CHECKING
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
 from music_assistant.controllers.streams.constants import VOICE_OVER_RAMP
+from music_assistant.controllers.streams.smart_fades.dj import (
+    DJ_PRESETS,
+    QUICK_CUT_SECONDS,
+    build_dj_crossfade_filter,
+)
 from music_assistant.controllers.streams.smart_fades.filters import (
     Filter,
     StreamingCrossfadeFilter,
@@ -362,17 +367,24 @@ class StandardCrossFade(SmartFade):
         logger: logging.Logger,
         crossfade_duration: float = 10.0,
         trailing_silence_bytes: int = 0,
+        preset: str = "standard",
     ) -> None:
         """
         Initialize StandardCrossFade.
 
         :param logger: Logger for debug output.
         :param crossfade_duration: Length of the crossfade overlap in seconds.
+        :param preset: Optional DJ filter for the overlapping samples.
         :param trailing_silence_bytes: Trailing silence in the outgoing tail that
             ``apply()`` slices off before crossfading.
         """
         super().__init__(logger)
-        self.crossfade_duration = crossfade_duration
+        self.preset = preset if preset in DJ_PRESETS else "standard"
+        self.crossfade_duration = (
+            min(crossfade_duration, QUICK_CUT_SECONDS)
+            if preset == "quick_cut"
+            else crossfade_duration
+        )
         self.trailing_silence_bytes = trailing_silence_bytes
         self.crossfade_size: int = 0
 
@@ -455,7 +467,7 @@ class StandardCrossFade(SmartFade):
             # aclosing so the mixer ffmpeg tears down here, not from a GC finalizer,
             # when the consumer aborts (closing this generator)
             async with aclosing(
-                super().apply(adjusted_fade_out_part, fade_in_part[:crossfade_size], pcm_format)
+                self._blend(adjusted_fade_out_part, fade_in_part[:crossfade_size], pcm_format)
             ) as blend:
                 async for chunk in blend:
                     yield chunk
@@ -483,7 +495,7 @@ class StandardCrossFade(SmartFade):
         # the consumer aborts mid-overlap (closing this generator while _overlap_stream
         # is still being read by the mixer's stdin feeder)
         async with aclosing(
-            super().apply(adjusted_fade_out_part, _overlap_stream(), pcm_format)
+            self._blend(adjusted_fade_out_part, _overlap_stream(), pcm_format)
         ) as blend:
             async for chunk in blend:
                 yield chunk
@@ -493,6 +505,39 @@ class StandardCrossFade(SmartFade):
         async for remaining_chunk in fade_in_part:
             for pcm_slice in iter_pcm_slices(remaining_chunk, pcm_format, 1000):
                 yield pcm_slice
+
+    async def _blend(
+        self, outgoing: bytes, incoming: bytes | AsyncGenerator[bytes], pcm_format: AudioFormat
+    ) -> AsyncGenerator[bytes]:
+        """Keep only the DJ overlap replayable until FFmpeg confirms success."""
+        if self.preset != "standard":
+            # Limit buffering to the overlap. Neither the outgoing prefix nor the
+            # incoming remainder should be emitted again when the DJ graph fails.
+            if not isinstance(incoming, bytes):
+                incoming = b"".join([part async for part in incoming])
+            try:
+                async with aclosing(super().apply(outgoing, incoming, pcm_format)) as mixed:
+                    result = [chunk async for chunk in mixed]
+            except (RuntimeError, BrokenPipeError, ConnectionResetError) as err:
+                self.logger.warning(
+                    "DJ preset %s failed, using standard crossfade: %s", self.preset, err
+                )
+                self.preset = "standard"
+            else:
+                for chunk in result:
+                    yield chunk
+                return
+        async with aclosing(super().apply(outgoing, incoming, pcm_format)) as mixed:
+            async for chunk in mixed:
+                yield chunk
+
+    def _get_ffmpeg_filters(
+        self, input_fadein_label: str = "[1]", input_fadeout_label: str = "[0]"
+    ) -> list[str]:
+        """Keep the original sample-based filter for standard crossfades."""
+        if self.preset == "standard":
+            return super()._get_ffmpeg_filters(input_fadein_label, input_fadeout_label)
+        return [build_dj_crossfade_filter(self.timing_info.crossfade_duration, self.preset)]
 
 
 class VoiceOverFade(SmartFade):

@@ -57,6 +57,7 @@ class SmartFadesMixer:
         fade_in_bytes_len: int,
         *,
         manual_skip: bool = False,
+        preset: str = "standard",
     ) -> SmartFade:
         """
         Pick the SmartFade implementation, prime its filters, and return it.
@@ -74,11 +75,12 @@ class SmartFadesMixer:
         :param fade_out_data: PCM buffer of the outgoing track's tail.
         :param fade_in_bytes_len: Expected length in bytes of the fade-in input.
         :param manual_skip: Blend an arbitrary cut without trimming a natural track ending.
+        :param preset: Fixed transition to use with a standard crossfade.
         """
         if manual_skip:
             # The normal silence detector discards the final 200 ms unconditionally.
             # At a manual cut these are live samples, possibly the entire remaining tail.
-            fade = StandardCrossFade(self.logger, standard_crossfade_duration)
+            fade = StandardCrossFade(self.logger, standard_crossfade_duration, preset=preset)
             fade.build(len(fade_out_data), fade_in_bytes_len, pcm_format)
             return fade
         if mode == CrossfadeMode.VOICE_OVER:
@@ -110,6 +112,7 @@ class SmartFadesMixer:
                 pcm_format=pcm_format,
                 standard_crossfade_duration=standard_crossfade_duration,
                 fade_out_analysis=fade_out_analysis,
+                preset=preset,
             )
         return smart_fade
 
@@ -170,6 +173,7 @@ class SmartFadesMixer:
         pcm_format: AudioFormat,
         standard_crossfade_duration: int,
         fade_out_analysis: AudioAnalysisData | None = None,
+        preset: str = "standard",
     ) -> StandardCrossFade:
         """
         Build a StandardCrossFade — the tail of the degradation chain, never fails.
@@ -179,6 +183,7 @@ class SmartFadesMixer:
 
         :param fade_out_data: PCM buffer of the outgoing track's tail.
         :param fade_in_bytes_len: Expected length in bytes of the fade-in input.
+        :param preset: Fixed transition to use with a standard crossfade.
         :param pcm_format: Audio format of both input buffers.
         :param standard_crossfade_duration: Duration in seconds for standard crossfade.
         :param fade_out_analysis: Outgoing analysis retained from a failed smart
@@ -207,6 +212,7 @@ class SmartFadesMixer:
             logger=self.logger,
             crossfade_duration=standard_crossfade_duration,
             trailing_silence_bytes=trailing_silence_bytes,
+            preset=preset,
         )
         smart_fade.build(len(fade_out_data) - trailing_silence_bytes, fade_in_bytes_len, pcm_format)
         self.logger.debug(

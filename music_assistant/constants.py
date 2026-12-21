@@ -270,6 +270,7 @@ CONF_LIVE_SOURCE_PLAYBACK_QUALITY: Final[str] = "live_source_playback_quality"
 CONF_RADIO_PLAYBACK_QUALITY: Final[str] = "radio_playback_quality"
 CONF_ALLOW_AUDIO_CACHE: Final[str] = "allow_audio_cache"
 CONF_SMART_FADES_MODE: Final[str] = "smart_fades_mode"  # legacy; consumed by one-time migration
+CONF_DJ_TRANSITION_PRESET: Final[str] = "dj_transition_preset"
 CONF_CROSSFADE_MODE: Final[str] = "crossfade_mode"
 CONF_SOCKS_URL: Final[str] = "socks_url"
 CONF_USE_SSL: Final[str] = "use_ssl"

@@ -44,6 +44,16 @@
       "label": "Standard crossfade duration (seconds)",
       "description": "How long the standard crossfade overlaps the end of one track with the start of the next."
     },
+    "dj_transition_preset": {
+      "label": "Transition preset",
+      "description": "Choose how music tracks overlap. Standard preserves the configured crossfade mode. A DJ preset replaces smart transitions while crossfade is on.",
+      "options": {
+        "standard": "Standard",
+        "club_bass_swap": "Club bass swap (250 Hz)",
+        "quick_cut": "Quick cut (up to 1.5 s)",
+        "echo_out": "Echo out"
+      }
+    },
     "crossfade_mode": {
       "label": "Crossfade mode",
       "description": "Crossfade overlaps the end of each track with the start of the next, so playback flows without gaps or abrupt cuts. Choose the type of crossfade here; turn crossfade on or off from the player controls. A player crossfades with the \"Continuous stream\" playback method, and with \"Track by track, queued on the player\" where the player supports it.\n\nSmart crossfade picks a transition that suits each pair of tracks, such as a beatmatched blend or a long fade over a quiet ending. It needs the smart fades analysis provider on a capable system and falls back to standard when unavailable.",

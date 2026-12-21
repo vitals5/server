@@ -25,13 +25,13 @@ class FlowLog(list[PlayLogEntry]):
         self.current: QueueItem | None = None
         self.skip_event = asyncio.Event()
         self.target: QueueItem | None = None
-        self.skip_duration = 0
+        self.skip_duration = 0.0
         self.mixing_skip = False
         self._stream: AsyncGenerator[bytes] | None = None
         self._reader: asyncio.Task[object] | None = None
         self._closed = asyncio.Event()
 
-    def request(self, target: QueueItem, duration: int) -> None:
+    def request(self, target: QueueItem, duration: float) -> None:
         """Replace an unconsumed request without starting a second producer."""
         self.skip_duration = duration
         self.target = target

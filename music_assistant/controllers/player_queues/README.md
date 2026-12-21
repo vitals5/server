@@ -949,6 +949,7 @@ the global value.
 | `autoplay_playlist` | global and per queue | none | `autoplay.py`, from the level the mode comes from |
 | `crossfade_enabled` | global | off | `controller.py`, for a queue without a pinned override |
 | `crossfade_mode` | global and per queue | smart crossfade when available, else standard | the Streams Controller |
+| `dj_transition_preset` | global | `standard` | Use the configured crossfade mode or select a DJ mix for music transitions. |
 | `crossfade_duration` | global | 8 seconds (3-15) | the Streams Controller, for a standard crossfade |
 | `crossfade_on_skip` | global and per queue | off globally, inherited per queue | Select a continuous stream automatically where supported. With crossfade enabled, manual changes use the standard overlap. Player buffering can delay them by several seconds. |
 | `volume_normalization` | global and per queue | on | the Streams Controller |

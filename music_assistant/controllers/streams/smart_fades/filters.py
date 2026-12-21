@@ -430,7 +430,7 @@ class StreamingCrossfadeFilter(Filter):
         if pre:
             fadeout_chain += f",atrim=end_sample={pre + ns}"
             fadein_chain += f",adelay={pre}S:all=1"
-        mix = "[xfade_out][xfade_in]amix=inputs=2:normalize=0"
+        mix = "[xfade_out][xfade_in]amix=inputs=2:dropout_transition=0:normalize=0"
         if self.limit_db is not None:
             mix += f",alimiter=limit={self.limit_db}dB:level=false:latency=true"
         # equal-power qsin curves; the default tri/tri dips ~3dB mid-fade on uncorrelated

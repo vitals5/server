@@ -141,6 +141,7 @@ from music_assistant.controllers.streams.item_gain import (
 from music_assistant.controllers.streams.ogg_handler import get_chained_ogg_stream
 from music_assistant.controllers.streams.radio import RadioStreams
 from music_assistant.controllers.streams.smart_fades import SmartFadesMixer
+from music_assistant.controllers.streams.smart_fades.dj import transition_preset
 from music_assistant.controllers.streams.smart_fades.fades import SmartFade, StandardCrossFade
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
 from music_assistant.controllers.streams.source_length import (
@@ -2413,6 +2414,7 @@ class StreamsAudio:
                         mode=transition_mode,
                         fade_out_data=fade_out_data,
                         fade_in_bytes_len=fade_in_buffer_size,
+                        preset=transition_preset(self.mass),
                     )
                     applied_mode = applied_crossfade_mode(smart_fade, transition_mode)
                     crossfade_timing = smart_fade.timing_info
@@ -2906,6 +2908,7 @@ class StreamsAudio:
                             fade_out_data=last_fadeout_part,
                             fade_in_bytes_len=incoming_crossfade_size,
                             manual_skip=manual_target is not None,
+                            preset=transition_preset(self.mass),
                         )
                         build_seconds = asyncio.get_event_loop().time() - build_started
                         timing_info = crossfade_smart_fade.timing_info
@@ -3281,7 +3284,7 @@ class StreamsAudio:
                 # armed late (or not at all) leaves less than that
                 min_fade_out_bytes = min_fade_out_size(item_crossfade_mode, pcm_format)
                 if interrupted:
-                    size = min(len(crossfade_buffer), flow_log.skip_duration * pcm_sample_size)
+                    size = min(len(crossfade_buffer), int(flow_log.skip_duration * pcm_sample_size))
                     last_fadeout_part = bytes(crossfade_buffer[: size - size % frame_size])
                     last_streamdetails = queue_track.streamdetails
                     last_queue_track = queue_track
