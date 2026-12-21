@@ -14,6 +14,7 @@ from music_assistant.constants import CONF_DJ_BPM_SYNC, CONF_PLAYER_QUEUES
 from music_assistant.controllers.streams.audio_analysis import SMART_FADES_ANALYSIS_DOMAIN
 from music_assistant.controllers.streams.smart_fades.dj import (
     adaptive_enabled,
+    bass_handoff,
     select_adaptive_transition,
 )
 from music_assistant.controllers.streams.smart_fades.fades import (
@@ -108,8 +109,9 @@ class SmartFadesMixer:
         fade_out_analysis: AudioAnalysisData | None = None
         tempo_ratio = 1.0
         adaptive = adaptive_enabled(self.streams.mass)
+        incoming_row = None
         if adaptive:
-            preset, tempo_ratio = await self.adaptive_transition(
+            preset, tempo_ratio, incoming_row = await self.adaptive_transition(
                 fade_out_streamdetails, fade_in_streamdetails, preset
             )
         if manual_skip and not adaptive and preset == "standard":
@@ -141,8 +143,8 @@ class SmartFadesMixer:
             fade.build(
                 len(fade_out_data) - fade.trailing_silence_bytes, fade_in_bytes_len, pcm_format
             )
-            return fade
-        if not adaptive and mode == CrossfadeMode.SMART_CROSSFADE:
+            smart_fade = fade
+        elif not adaptive and mode == CrossfadeMode.SMART_CROSSFADE:
             smart_fade, fade_out_analysis = await self._build_smart_crossfade(
                 fade_in_streamdetails=fade_in_streamdetails,
                 fade_out_streamdetails=fade_out_streamdetails,
@@ -160,26 +162,43 @@ class SmartFadesMixer:
                 preset=preset,
                 tempo_ratio=tempo_ratio,
             )
+        if isinstance(smart_fade, StandardCrossFade) and smart_fade.preset == "club_bass_swap":
+            try:
+                if not adaptive:
+                    incoming_row = await self.streams.audio_analysis.get_audio_analysis(
+                        fade_in_streamdetails.item_id,
+                        fade_in_streamdetails.provider,
+                        priority=(SMART_FADES_ANALYSIS_DOMAIN,),
+                    )
+                smart_fade.bass_handoff = bass_handoff(
+                    smart_fade.timing_info.crossfade_duration,
+                    incoming_row,
+                    cue_position,
+                    smart_fade.tempo_ratio,
+                )
+            except Exception as err:  # noqa: BLE001 - optional beat information
+                self.logger.debug("Using timed bass swap: %s", err)
         return smart_fade
 
     async def adaptive_transition(
         self, outgoing: StreamDetails, incoming: StreamDetails, fallback: str
-    ) -> tuple[str, float]:
+    ) -> tuple[str, float, AudioAnalysisData | None]:
         """Read only existing Smart Fades rows. Never enqueue or wait for analysis."""
         try:
             a, b = await self._load_analyses(outgoing, incoming)
         except Exception as err:  # noqa: BLE001 - optional metadata must not interrupt playback
             self.logger.warning("Cannot read Smart Fades tempos, using %s: %s", fallback, err)
-            return fallback, 1.0
+            return fallback, 1.0, None
         sync = (
             self.streams.mass.config.get_raw_core_config_value(
                 CONF_PLAYER_QUEUES, CONF_DJ_BPM_SYNC, False
             )
             is True
         )
-        return select_adaptive_transition(
+        preset, ratio = select_adaptive_transition(
             a.bpm if a else None, b.bpm if b else None, fallback, sync
         )
+        return preset, ratio, b
 
     async def mix(
         self,

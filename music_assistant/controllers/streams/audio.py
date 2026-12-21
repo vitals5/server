@@ -3075,6 +3075,10 @@ class StreamsAudio:
                                 remaining = (
                                     (queue_track.streamdetails.duration or 0)
                                     - (play_log_entry.seek_position or 0)
+                                    - flow_log.cue_adjustment(
+                                        len(flow_log) - 1, position / pcm_sample_size
+                                    )
+                                    * track_playback_speed
                                 ) / track_playback_speed - position / pcm_sample_size
                                 outro_end = await outro_cut_position(
                                     detector,
@@ -3172,6 +3176,15 @@ class StreamsAudio:
                                 if cue_position
                                 else fade_out_share_size(fadeout_timing, pcm_format)
                             )
+                            if (
+                                cue_position
+                                and fadeout_timing.fadein_tempo_adjustment
+                                and fadeout_timing.crossfade_duration > 0
+                            ):
+                                flow_log.cue_tempos[len(flow_log) - 1] = (
+                                    fadeout_timing.crossfade_duration,
+                                    fadeout_timing.fadein_tempo_adjustment,
+                                )
                             assert last_play_log_entry.seconds_streamed is not None
                             last_play_log_entry.seconds_streamed -= (
                                 len(last_fadeout_part) / pcm_sample_size
@@ -3222,6 +3235,7 @@ class StreamsAudio:
                                 crossfade_bytes_written = 0
                                 remaining_bytes = b""
                                 # mix failed — undo the eager seek_position
+                                flow_log.cue_tempos.pop(len(flow_log) - 1, None)
                                 queue_track.streamdetails.seek_position = raw_seek_position
                                 play_log_entry.seek_position = raw_seek_position
                                 # The mixer teardown cancels its feeder, which was
@@ -3440,7 +3454,14 @@ class StreamsAudio:
                     assert play_log_entry.seek_position is not None
                     written_seconds = (
                         play_log_entry.seek_position
-                        + (seconds_streamed + tail_seconds) * track_playback_speed
+                        + (
+                            seconds_streamed
+                            + tail_seconds
+                            + flow_log.cue_adjustment(
+                                len(flow_log) - 1, seconds_streamed + tail_seconds
+                            )
+                        )
+                        * track_playback_speed
                     )
                     apply_measured_duration(
                         queue_track.streamdetails,
@@ -3460,8 +3481,12 @@ class StreamsAudio:
                         # The speaker clock lags behind the PCM producer. Count the
                         # exact held frames, including a partial final decoder chunk.
                         manual_end = (
-                            play_log_entry.seek_position or 0
-                        ) + play_log_entry.seconds_streamed
+                            (play_log_entry.seek_position or 0)
+                            + play_log_entry.seconds_streamed
+                            + flow_log.cue_adjustment(
+                                len(flow_log) - 1, play_log_entry.seconds_streamed
+                            )
+                        )
                 self.logger.debug(
                     "Finished Streaming queue track: %s (%s) on queue %s",
                     queue_track.streamdetails.uri,

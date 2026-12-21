@@ -401,6 +401,7 @@ class StandardCrossFade(SmartFade):
         self.tempo_ratio = (
             round(clamp_tempo(tempo_ratio), 4) if self.preset == "club_bass_swap" else 1.0
         )
+        self.bass_handoff: float | None = None
         self.incoming_size = 0
         self.crossfade_duration = (
             min(crossfade_duration, QUICK_CUT_SECONDS)
@@ -583,7 +584,10 @@ class StandardCrossFade(SmartFade):
             return super()._get_ffmpeg_filters(input_fadein_label, input_fadeout_label)
         return [
             build_dj_crossfade_filter(
-                self.timing_info.crossfade_duration, self.preset, self.tempo_ratio
+                self.timing_info.crossfade_duration,
+                self.preset,
+                self.tempo_ratio,
+                self.bass_handoff,
             )
         ]
 

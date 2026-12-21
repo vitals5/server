@@ -601,6 +601,8 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 stream_pos_in_item = min(
                     elapsed_time_queue_total - played_time, entry_stream_duration
                 )
+                if isinstance(flow_log, FlowLog):
+                    stream_pos_in_item += flow_log.cue_adjustment(log_index, stream_pos_in_item)
                 track_time = track_sec_skipped + stream_pos_in_item * entry_speed
                 break
         if not self._position_is_reliable(player):

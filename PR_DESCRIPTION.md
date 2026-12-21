@@ -3,12 +3,12 @@
 Use `build/ha-dj-mode` for combined testing and add-on releases.
 The outro branch starts at `dev` (`d37a863e0`). The adaptive branch stacks
 on the preset change at `8c3c93f39`. Review it against that preset commit,
-then target upstream dev once the preset change has landed. The combined
-build also includes the 250 Hz phase correction from `b566385ce`.
+then target upstream dev once the preset change has landed. The cue branch builds on the manual skip branch.
 
 | Branch | Scope |
 | --- | --- |
 | [feat/manual-skip-crossfade](https://github.com/vitals5/server/tree/feat/manual-skip-crossfade) | Manual transitions in a running flow, global default, queue overrides and automatic continuous playback |
+| [feat/flow-cue-point-crossfade](https://github.com/vitals5/server/tree/feat/flow-cue-point-crossfade) | Play by index at a protected source position, with a matching play log |
 | [feat/dj-transition-presets](https://github.com/vitals5/server/tree/feat/dj-transition-presets) | Fixed DJ transitions and standard fallback if FFmpeg rejects a preset |
 | [feat/flow-master-limiter](https://github.com/vitals5/server/tree/feat/flow-master-limiter) | Optional peak control at the transition and final continuous output |
 | [feat/smart-intro-skip](https://github.com/vitals5/server/tree/feat/smart-intro-skip) | Bounded lookahead and media-time offsets for incoming music tracks |
@@ -27,11 +27,18 @@ queue can override the global skip setting when DJ Mode is on. Enabling skip fad
 supported and leaves the saved playback method intact. Audio already
 buffered at the speaker can delay a skip by roughly 2–10 seconds.
 
-- **Standard** uses the configured mode for natural transitions and the
-  standard overlap for manual skips. **Club bass swap** splits at 250 Hz
-  and blends both bass lines over the entire selected duration. At the
-  midpoint both bass lines play at half gain. Set the duration globally
-  under **Playback → Crossfade**, including when Smart Crossfade is selected.
+- For native **Smart Crossfade** on skip, enable **Crossfade on skip**,
+  select **Standard** as the DJ preset, turn adaptive selection off
+  and select Smart Crossfade in the regular crossfade settings.
+  The planner uses the current cut, cached beat grids, energy and vocal
+  activity. Without usable analysis or eight seconds of outgoing audio
+  it keeps the full manual tail for a standard crossfade.
+- **Club bass swap** keeps the outgoing bass while the upper bands
+  blend over the whole selected duration. A smooth exchange of the lows
+  finishes on an incoming downbeat near two thirds of the overlap, or
+  at two thirds when the grid is unavailable. The 250 Hz split reconstructs
+  the upper band by subtracting the low band from the original signal.
+  Set the duration globally under **Playback → Crossfade**.
   **Quick cut** caps the overlap at 1.5 seconds, including the outgoing
   tail collected on a skip. **Echo out** confines the echo to the overlap.
 - **Flow master limiter** limits peaks at 95% of full scale. Enable it before
@@ -45,6 +52,19 @@ buffered at the speaker can delay a skip by roughly 2–10 seconds.
   configured limit and 25% of the track, or after 2.5 seconds of wall time.
   On timeout or without a clear match, playback starts at the first audible window
   or at the beginning if there was none.
+
+## Manual cue points
+
+Call `player_queues.play_index(queue_id, index, seek_position=30)` to
+crossfade to second 30 of a seekable music track. The API accepts whole
+seconds. Automatic intro and drum detection are skipped. The planner
+rebases the incoming grid and moves the overlap on the outgoing side
+instead of trimming the selected entry. The UI clock starts at the cue
+when the overlap begins, including when tempo matching is active.
+Transport seeks, explicit fade-ins, live sources and cues with at most
+three seconds remaining use the ordinary player restart. A failed cue
+open retries through that path only while the same session is active.
+The add-on provides the API. There is no cue editor or preview deck.
 
 ## Quiet endings and adaptive transitions
 
@@ -75,7 +95,9 @@ The combined test in `tests/controllers/streams/test_dj_mode_flow.py`
 exercises real FFmpeg mixing, the limiter, intro detection and progress
 tracking for natural, early and manual transitions. It covers both
 cached tempos and missing analysis, including a 126 to 120 BPM transition
-with drum detection and a 1.05 tempo ratio. Run the repository
+with drum detection and a 1.05 tempo ratio. The cue integration tests also
+render a protected entry through Smart Crossfade, each DJ preset and
+adaptive tempo matching. Run the repository
 checks with `pre-commit run --all-files` and the test suite with
 `python -m pytest -n auto --dist loadfile`. Check the integration workflow
 with `actionlint .github/workflows/build-ha-addon.yml`.

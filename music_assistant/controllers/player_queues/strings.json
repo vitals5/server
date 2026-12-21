@@ -66,7 +66,7 @@
     },
     "crossfade_duration": {
       "label": "Crossfade duration (seconds)",
-      "description": "Sets the overlap for standard crossfade and DJ presets. Club bass swap blends both bass tracks over the full duration. Quick cut is capped at 1.5 seconds. Smart crossfade chooses its own timing."
+      "description": "Sets the overlap for standard crossfade and DJ presets. Club bass swap brings in the new mids and highs over the full duration and hands the bass over on a downbeat when available. Quick cut is capped at 1.5 seconds. Smart crossfade chooses its own timing."
     },
     "dj_transition_preset": {
       "label": "Transition preset",

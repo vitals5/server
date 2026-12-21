@@ -27,6 +27,7 @@ class FlowLog(list[PlayLogEntry]):
         self.target: QueueItem | None = None
         self.target_seek_position = 0
         self.skip_duration = 0.0
+        self.cue_tempos: dict[int, tuple[float, float]] = {}
         self.mixing_skip = False
         self._stream: AsyncGenerator[bytes] | None = None
         self._reader: asyncio.Task[object] | None = None
@@ -44,6 +45,13 @@ class FlowLog(list[PlayLogEntry]):
         self._clear_request()
         self.mixing_skip = target is not None
         return target, position
+
+    def cue_adjustment(self, index: int, elapsed: float) -> float:
+        """Map elapsed output to source time during and after a tempo-matched cue."""
+        if index not in self.cue_tempos:
+            return 0
+        duration, delta = self.cue_tempos[index]
+        return delta * min(1.0, max(0.0, elapsed / duration))
 
     async def abort_skip(self) -> bool:
         """Close a suspended transition or interrupt the read currently feeding it."""

@@ -950,7 +950,7 @@ the global value.
 | `crossfade_enabled` | global | off | `controller.py`, for a queue without a pinned override |
 | `crossfade_mode` | global and per queue | smart crossfade when available, else standard | the Streams Controller |
 | `dj_mode_enabled` | global | off | Enable DJ Mode. Turning it off preserves all DJ preferences, including queue overrides, and restores normal playback. The regular crossfade duration remains independent. |
-| `dj_transition_preset` | global | `standard` | Use the configured crossfade mode or select a DJ mix for music transitions. Club bass swap blends both bass bands across the full configured overlap with complementary half-sine curves. |
+| `dj_transition_preset` | global | `standard` | Use the configured crossfade mode or select a DJ mix for music transitions. Club bass swap introduces the new mids and highs over the full overlap, then trades the bass lines over roughly a third of it. The incoming kick takes over on a downbeat when the Smart Fades grid is available. |
 | `flow_master_limiter` | global | `False` | Limit continuous streams and their crossfades to 95% of full scale. |
 | `dj_intro_skip_mode` | global | `off` | Skip quiet openings or choose `drum_beat` to seek three regularly spaced percussion hits on incoming tracks in continuous playback. Keep 200 ms before the first hit, or the audible intro if no rhythm is confirmed. |
 | `dj_intro_skip_max_seconds` | global | `20` | Scan 5 to 45 seconds at most, capped at one quarter of the track. |
