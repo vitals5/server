@@ -950,7 +950,7 @@ the global value.
 | `crossfade_enabled` | global | off | `controller.py`, for a queue without a pinned override |
 | `crossfade_mode` | global and per queue | smart crossfade when available, else standard | the Streams Controller |
 | `crossfade_duration` | global | 8 seconds (3-15) | the Streams Controller, for a standard crossfade |
-| `crossfade_on_skip` | global and per queue | off globally, inherited per queue | Select a continuous stream automatically where supported. With crossfade enabled, manual changes use the standard overlap. Player buffering can delay them by several seconds. |
+| `crossfade_on_skip` | global and per queue | off globally, inherited per queue | Select a continuous stream automatically where supported. With Smart Crossfade, manual changes use the beat grid, energy and vocal activity at the actual cut. Missing analysis or less than eight seconds of usable audio falls back to the standard overlap. Player buffering can delay them by several seconds. |
 | `volume_normalization` | global and per queue | on | the Streams Controller |
 | `pause_timeout` | global | 30 seconds (30-240) | `controller.py`, the pause watcher |
 

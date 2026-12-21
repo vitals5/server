@@ -1384,7 +1384,7 @@
   "provider.party.config_categories.guest_features": "Gastbeiträge",
   "provider.party.config_categories.karaoke": "Karaoke",
   "provider.sonic_similarity.config_categories.similarity_search": "Ähnlichkeitssuche",
-  "core.player_queues.config_entries.crossfade_on_skip.description": "Verwendet bei unterstützten Geräten automatisch einen kontinuierlichen Stream (Flow Mode). Aktiviere Crossfade, um auch beim manuellen Titelwechsel mit der Standarddauer zu überblenden. Der Gerätepuffer kann den Wechsel um mehrere Sekunden verzögern. Die globale Einstellung gilt ab dem nächsten Wiedergabestart, sofern die Warteschlange keine eigene Einstellung hat.",
+  "core.player_queues.config_entries.crossfade_on_skip.description": "Verwendet bei unterstützten Geräten automatisch einen kontinuierlichen Stream (Flow Mode). Smart Crossfade nutzt die Musik an der Sprungstelle, wenn Analysedaten und mindestens acht Sekunden Audio vorliegen. Sonst greift der Standard-Crossfade. Der Gerätepuffer kann den Wechsel um mehrere Sekunden verzögern. Die globale Einstellung gilt ab dem nächsten Wiedergabestart, sofern die Warteschlange keine eigene Einstellung hat.",
   "core.player_queues.config_entries.crossfade_on_skip.label": "Crossfade beim Überspringen",
   "core.player_queues.config_entries.crossfade_duration.description": "Wie lange sich der Standard-Crossfade zwischen dem Ende eines Titels und dem Beginn des nächsten überschneidet.",
   "core.player_queues.config_entries.crossfade_duration.label": "Standard-Crossfade-Dauer (Sekunden)",

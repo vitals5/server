@@ -5,8 +5,9 @@
 Enable **Crossfade on skip** under **Settings → Playback → Crossfade** for
 all players or set it on an individual queue. The global default is off.
 Queues inherit the global value unless they have an explicit override.
-Enable regular crossfade as well. Manual transitions use the standard
-duration even when natural transitions use Smart Crossfade.
+Enable regular crossfade as well. Smart Crossfade plans the transition at the actual cut
+using the buffered audio and cached beat and vocal analysis. When the
+window or analysis is insufficient, it uses the standard crossfade.
 
 The playback owner's queue selects Continuous stream (Flow Mode) on supported
 protocols while the option is active. The stored playback method remains
@@ -34,7 +35,7 @@ player restart.
 - The decoder retains the first unplayed PCM frames up to the configured
   window or EOF. Closing its generator and stale prefetch releases readers
   before the new source opens. The stream keeps its PCM format and hands
-  the two parts to the existing standard mixer. A manual cut can be shorter
+  the two parts to the configured mixer. A manual cut can be shorter
   than three seconds and bypasses the natural ending's 200 ms silence trim.
 - Output bytes and the incoming seek offset follow the existing play log.
   A skip never writes the shortened playback length back as the full song

@@ -2634,6 +2634,7 @@ class StreamsAudio:
         assert pcm_format.content_type.is_pcm()
         queue_track = None
         last_fadeout_part: bytes = b""
+        manual_end: float | None = None
         last_streamdetails: StreamDetails | None = None
         last_queue_track: QueueItem | None = None
         last_play_log_entry: PlayLogEntry | None = None
@@ -2834,9 +2835,10 @@ class StreamsAudio:
                     # a tail overlap the outgoing item declared plays into the item it was
                     # planned against, whatever the queue's crossfade setting
                     requested_mode = incoming_mode
-                    if manual_target is not None:
-                        requested_mode = CrossfadeMode.STANDARD_CROSSFADE
-                    elif (declared := last_streamdetails.tail_overlap) is not None:
+                    if (
+                        manual_target is None
+                        and (declared := last_streamdetails.tail_overlap) is not None
+                    ):
                         requested_mode = (
                             CrossfadeMode.VOICE_OVER
                             if queue_track.queue_item_id == declared.next_queue_item_id
@@ -2906,6 +2908,7 @@ class StreamsAudio:
                             fade_out_data=last_fadeout_part,
                             fade_in_bytes_len=incoming_crossfade_size,
                             manual_skip=manual_target is not None,
+                            manual_end=manual_end if track_playback_speed == 1 else None,
                         )
                         build_seconds = asyncio.get_event_loop().time() - build_started
                         timing_info = crossfade_smart_fade.timing_info
@@ -3338,12 +3341,19 @@ class StreamsAudio:
                         play_log_entry=play_log_entry,
                         resumed=bool(raw_seek_position),
                     )
+                manual_end = None
                 if last_play_log_entry is play_log_entry and last_fadeout_part:
                     # Pre-count the full crossfade tail so the queue index calculation
                     # doesn't undercount while waiting for the next track's crossfade mix.
                     # This will be corrected to crossfade_total/2 once the mix completes.
                     assert play_log_entry.seconds_streamed is not None
                     play_log_entry.seconds_streamed += len(last_fadeout_part) / pcm_sample_size
+                    if interrupted and track_playback_speed == 1:
+                        # The speaker clock lags behind the PCM producer. Count the
+                        # exact held frames, including a partial final decoder chunk.
+                        manual_end = (
+                            play_log_entry.seek_position or 0
+                        ) + play_log_entry.seconds_streamed
                 self.logger.debug(
                     "Finished Streaming queue track: %s (%s) on queue %s",
                     queue_track.streamdetails.uri,

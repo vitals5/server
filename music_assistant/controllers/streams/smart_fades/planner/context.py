@@ -207,6 +207,8 @@ def build_transition_context(
     fade_in_analysis: AudioAnalysisData,
     buffer_duration: float,
     logger: logging.Logger,
+    *,
+    manual_skip: bool = False,
 ) -> TransitionContext:
     """
     Build the immutable per-transition context from the two tracks' analysis.
@@ -319,8 +321,17 @@ def build_transition_context(
     # the tier reads the kick-folded anchor, never the pure full-band
     # mix_out_anchor: a kick-timed track's blendability window ends where its
     # kick dies
+    # A short manual tail can carry a blend, but not eight whole bars.
+    # Include real preceding bars only in the tempo stability check. Never
+    # hand the renderer a beat outside the audio actually held.
+    tier_deck = outgoing
+    if manual_skip and len(grid_downbeats) >= 2 and fade_out_analysis.downbeats:
+        history = np.asarray(fade_out_analysis.downbeats, dtype=np.float32) - buffer_offset
+        recent = history[history <= tier_anchor][-8:]
+        if len(recent) > len(grid_downbeats):
+            tier_deck = replace(outgoing, downbeats=recent)
     cross_meter, tier, quick_fade_trigger = _choose_tier_with_trigger(
-        outgoing, incoming, tier_anchor, incoming_opens_on_beat
+        tier_deck, incoming, tier_anchor, incoming_opens_on_beat
     )
     bpm_diff_percent = _bpm_diff_percent(outgoing.bpm, incoming.bpm)
 
