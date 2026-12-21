@@ -68,7 +68,6 @@ from music_assistant.constants import (
     DLNA_CONTENT_FEATURES_FILE,
     DLNA_CONTENT_FEATURES_REALTIME,
     ICY_HEADERS,
-    MIN_CROSSFADE_DURATION,
     VERBOSE_LOG_LEVEL,
     WILDCARD_BIND_IPS,
 )
@@ -120,7 +119,7 @@ from music_assistant.controllers.streams.file_stream import (
     parse_range,
     player_hangs_up,
 )
-from music_assistant.controllers.streams.flow_skip import FlowLog
+from music_assistant.controllers.streams.flow_skip import FlowLog, cue_allowed
 from music_assistant.controllers.streams.hls_stream import (
     HLS_CODECS,
     INIT_SEGMENT_NAME,
@@ -487,7 +486,12 @@ class StreamsController(CoreController):
         return queue_id in self._boundary_mix_owners
 
     async def trigger_flow_skip(
-        self, queue_id: str, next_item: QueueItem, *, seek_position: int = 0
+        self,
+        queue_id: str,
+        next_item: QueueItem,
+        *,
+        seek_position: int = 0,
+        transition_only: bool = False,
     ) -> bool:
         """Request a manual transition from the producer of this queue's live log."""
         data = self.mass.player_queues.queue_data_or_none(queue_id)
@@ -503,9 +507,19 @@ class StreamsController(CoreController):
             or current is None
             or duration <= 0
             or mode == CrossfadeMode.DISABLED
-            or not self.audio.crossfade_allowed(
-                current, mode, flow_mode=True, next_queue_item=next_item
-            )
+        ):
+            return False
+        if transition_only:
+            # The user selected this boundary explicitly. Both inputs use the same flow
+            # format, so the automatic gapless-album policy does not apply here.
+            if (
+                mode not in (CrossfadeMode.STANDARD_CROSSFADE, CrossfadeMode.SMART_CROSSFADE)
+                or current.queue_item_id == next_item.queue_item_id
+                or current.uri == next_item.uri
+            ):
+                return False
+        elif not self.audio.crossfade_allowed(
+            current, mode, flow_mode=True, next_queue_item=next_item
         ):
             return False
         for item in (current, next_item):
@@ -519,21 +533,15 @@ class StreamsController(CoreController):
                 or details.stream_error
             ):
                 return False
-            if seek_position and (
-                details.is_realtime
-                or seek_position < 0
-                or (
-                    item is next_item
-                    and (
-                        not details.allow_seek
-                        or not details.duration
-                        or not isfinite(details.duration)
-                        or seek_position >= details.duration - MIN_CROSSFADE_DURATION
-                    )
-                )
-            ):
+            if (transition_only or seek_position) and details.is_realtime:
                 return False
-        log.request(next_item, duration, seek_position)
+            if transition_only:
+                length = details.duration or item.duration
+                if length is None or length <= 0 or not isfinite(length):
+                    return False
+        if seek_position and not cue_allowed(next_item, seek_position):
+            return False
+        log.request(next_item, duration, seek_position, allow_cue_restart=not transition_only)
         return True
 
     def flow_stream_blends_items(self, queue: PlayerQueue, start_queue_item: QueueItem) -> bool:
