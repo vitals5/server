@@ -60,6 +60,7 @@ from music_assistant.constants import (
     PlaybackMethod,
     PlaybackQuality,
 )
+from music_assistant.helpers.dj_mode import dj_mode_enabled
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
@@ -630,7 +631,7 @@ class PlayerProtocol(ABC):
         """Return the effective playback method for the playback owner's queue."""
         # Override the method only while the playback owner's queue requests skip fades.
         # Keeping the stored method intact restores it when the opt-in is cleared.
-        if (player := self.player) is not None:
+        if (player := self.player) is not None and dj_mode_enabled(player.mass):
             mass = player.mass
             owner = mass.players.get_playback_owner(player)
             queue_id = mass.player_queues.queue_id_for(owner.player_id)

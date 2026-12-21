@@ -552,6 +552,7 @@
     "click_actions": "Album and playlist tracks",
     "autoplay": "Autoplay",
     "crossfade": "Crossfade",
+    "dj_mode": "DJ Mode",
     "volume_normalization": "Volume normalization",
     "smart_shuffle": "Smart shuffle",
     "avoid_repeats": "Avoid repeats",

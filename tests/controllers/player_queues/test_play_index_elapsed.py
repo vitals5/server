@@ -13,6 +13,7 @@ from music_assistant_models.media_items import Track
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 
+from music_assistant.constants import CONF_DJ_MODE_ENABLED
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData, SleepTimerTarget
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
@@ -242,7 +243,9 @@ async def test_manual_track_change_keeps_the_flow(command: str) -> None:
     queue.crossfade_enabled = queue.flow_mode = True
     mass = cast("MagicMock", ctrl.mass)
     mass.config.get_effective_player_queue_config_value.return_value = True
-    mass.config.get_raw_core_config_value.return_value = 5
+    mass.config.get_raw_core_config_value.side_effect = lambda _, key, _default: (
+        True if key == CONF_DJ_MODE_ENABLED else 5
+    )
     player = mass.players.get_player.return_value
     player.playback_state = PlaybackState.PLAYING
     player.fake_paused = False
@@ -280,7 +283,9 @@ async def test_manual_track_change_keeps_the_flow(command: str) -> None:
     assert queue.elapsed_time == 0
 
 
-@pytest.mark.parametrize("reason", ["disabled", "per_item", "paused", "zero", "no_stream", "off"])
+@pytest.mark.parametrize(
+    "reason", ["disabled", "per_item", "paused", "zero", "no_stream", "off", "master_off"]
+)
 async def test_manual_skip_falls_back_to_player_restart(reason: str) -> None:
     """A refused skip and every disabled prerequisite use the ordinary player start."""
     ctrl, queue, _signals = _controller_with_stale_queue()
@@ -289,7 +294,9 @@ async def test_manual_skip_falls_back_to_player_restart(reason: str) -> None:
     queue.flow_mode = reason != "per_item"
     mass = cast("MagicMock", ctrl.mass)
     mass.config.get_effective_player_queue_config_value.return_value = reason != "disabled"
-    mass.config.get_raw_core_config_value.return_value = 0 if reason == "zero" else 5
+    mass.config.get_raw_core_config_value.side_effect = lambda _, key, _default: (
+        reason != "master_off" if key == CONF_DJ_MODE_ENABLED else (0 if reason == "zero" else 5)
+    )
     player = mass.players.get_player.return_value
     player.playback_state = queue.state
     player.extra_data = {}

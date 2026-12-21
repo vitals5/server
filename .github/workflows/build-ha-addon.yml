@@ -1,9 +1,9 @@
-name: Build & Publish HA Add-on Image
+name: Build & Publish ha-dj-mode
 
 on:
   push:
     branches:
-      - build/ha-party-edition
+      - build/ha-dj-mode
   workflow_dispatch:
 
 permissions:
@@ -11,7 +11,7 @@ permissions:
   packages: write
 
 concurrency:
-  group: ha-addon-publication
+  group: ha-dj-mode-publication
   cancel-in-progress: false
 
 env:

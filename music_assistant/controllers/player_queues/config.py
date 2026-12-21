@@ -36,6 +36,7 @@ from music_assistant.constants import (
     CONF_DJ_BPM_SYNC,
     CONF_DJ_INTRO_SKIP_MAX_SECONDS,
     CONF_DJ_INTRO_SKIP_MODE,
+    CONF_DJ_MODE_ENABLED,
     CONF_DJ_OUTRO_TRIM_MODE,
     CONF_DJ_TRANSITION_PRESET,
     CONF_ENTRY_CROSSFADE_DURATION,
@@ -96,6 +97,7 @@ from music_assistant.controllers.player_queues.constants import (
     SMART_SHUFFLE_SONG_RECENCY_OPTIONS,
     ArtistOrder,
 )
+from music_assistant.helpers.dj_mode import dj_mode_enabled
 
 if TYPE_CHECKING:
     from music_assistant import MusicAssistant
@@ -108,6 +110,7 @@ CATEGORY_SMART_SHUFFLE = "smart_shuffle"
 CATEGORY_AVOID_REPEATS = "avoid_repeats"
 CATEGORY_AUTOPLAY = "autoplay"
 CATEGORY_CROSSFADE = "crossfade"
+CATEGORY_DJ_MODE = "dj_mode"
 CATEGORY_VOLUME_NORMALIZATION = "volume_normalization"
 CATEGORY_PLAYBACK = "playback"
 
@@ -132,6 +135,7 @@ def core_config_entries(mass: MusicAssistant) -> tuple[ConfigEntry, ...]:
         *_smart_shuffle_entries(per_queue=False),
         *_autoplay_entries(mass, None, per_queue=False),
         *_crossfade_entries(mass, per_queue=False),
+        *_dj_mode_entries(),
         _volume_normalization_entry(per_queue=False),
         _pause_timeout_entry(),
     )
@@ -450,102 +454,119 @@ def _crossfade_entries(mass: MusicAssistant, *, per_queue: bool) -> list[ConfigE
         ),
     ]
     if not per_queue:
-        # a numeric range can't carry a "global" option, so the duration is global-only
-        entries.append(
-            ConfigEntry(
-                key=CONF_DJ_OUTRO_TRIM_MODE,
-                type=ConfigEntryType.STRING,
-                default_value="off",
-                options=[
-                    ConfigValueOption("off"),
-                    ConfigValueOption("silence"),
-                    ConfigValueOption("energy_drop"),
-                ],
-                category=CATEGORY_CROSSFADE,
-            )
-        )
-        entries.append(
-            ConfigEntry(
-                key=CONF_DJ_ADAPTIVE_TRANSITIONS,
-                type=ConfigEntryType.BOOLEAN,
-                default_value=False,
-                category=CATEGORY_CROSSFADE,
-            )
-        )
-        entries.append(
-            ConfigEntry(
-                key=CONF_DJ_BPM_SYNC,
-                type=ConfigEntryType.BOOLEAN,
-                default_value=False,
-                depends_on=CONF_DJ_ADAPTIVE_TRANSITIONS,
-                category=CATEGORY_CROSSFADE,
-            )
-        )
         entries.append(CONF_ENTRY_CROSSFADE_DURATION)
-        entries.append(
-            ConfigEntry(
-                key=CONF_DJ_TRANSITION_PRESET,
-                type=ConfigEntryType.STRING,
-                default_value="standard",
-                options=[
-                    ConfigValueOption("standard"),
-                    ConfigValueOption("club_bass_swap"),
-                    ConfigValueOption("quick_cut"),
-                    ConfigValueOption("echo_out"),
-                ],
-                category=CATEGORY_CROSSFADE,
-            )
-        )
-        entries.append(
-            ConfigEntry(
-                key=CONF_FLOW_MASTER_LIMITER,
-                type=ConfigEntryType.BOOLEAN,
-                default_value=False,
-                category=CATEGORY_CROSSFADE,
-            )
-        )
-        entries.append(
-            ConfigEntry(
-                key=CONF_DJ_INTRO_SKIP_MODE,
-                type=ConfigEntryType.STRING,
-                default_value="off",
-                options=[
-                    ConfigValueOption("off"),
-                    ConfigValueOption("silence"),
-                    ConfigValueOption("quiet_intro"),
-                    ConfigValueOption("aggressive"),
-                    ConfigValueOption("drum_beat"),
-                ],
-                category=CATEGORY_CROSSFADE,
-            )
-        )
-        entries.append(
-            ConfigEntry(
-                key=CONF_DJ_INTRO_SKIP_MAX_SECONDS,
-                type=ConfigEntryType.INTEGER,
-                default_value=20,
-                range=(5, 45),
-                category=CATEGORY_CROSSFADE,
-            )
-        )
-    # Keep the boolean format of existing overrides. An unset queue inherits
-    # the current global value both in the settings form and during playback.
-    skip_default = False
-    if per_queue:
-        skip_default = (
-            mass.config.get_raw_core_config_value(CONF_PLAYER_QUEUES, CONF_CROSSFADE_ON_SKIP, False)
-            is True
-        )
+        return entries
+    # The per-queue form has no global switch to depend on. Keep its saved
+    # override in the schema even when the DJ controls are hidden.
     entries.append(
         ConfigEntry(
             key=CONF_CROSSFADE_ON_SKIP,
             type=ConfigEntryType.BOOLEAN,
-            default_value=skip_default,
+            default_value=mass.config.get_raw_core_config_value(
+                CONF_PLAYER_QUEUES, CONF_CROSSFADE_ON_SKIP, False
+            )
+            is True,
             category=CATEGORY_CROSSFADE,
-            requires_reload=per_queue,
+            hidden=not dj_mode_enabled(mass),
+            requires_reload=True,
         )
     )
     return entries
+
+
+def _dj_mode_entries() -> tuple[ConfigEntry, ...]:
+    """Group optional playback features behind one global switch."""
+    return (
+        ConfigEntry(
+            key=CONF_DJ_MODE_ENABLED,
+            type=ConfigEntryType.BOOLEAN,
+            default_value=False,
+            category=CATEGORY_DJ_MODE,
+        ),
+        ConfigEntry(
+            key=CONF_CROSSFADE_ON_SKIP,
+            type=ConfigEntryType.BOOLEAN,
+            default_value=False,
+            category=CATEGORY_DJ_MODE,
+            depends_on=CONF_DJ_MODE_ENABLED,
+            depends_on_value=True,
+        ),
+        ConfigEntry(
+            key=CONF_FLOW_MASTER_LIMITER,
+            type=ConfigEntryType.BOOLEAN,
+            default_value=False,
+            category=CATEGORY_DJ_MODE,
+            depends_on=CONF_DJ_MODE_ENABLED,
+            depends_on_value=True,
+        ),
+        ConfigEntry(
+            key=CONF_DJ_TRANSITION_PRESET,
+            type=ConfigEntryType.STRING,
+            default_value="standard",
+            options=[
+                ConfigValueOption("standard"),
+                ConfigValueOption("club_bass_swap"),
+                ConfigValueOption("quick_cut"),
+                ConfigValueOption("echo_out"),
+            ],
+            category=CATEGORY_DJ_MODE,
+            depends_on=CONF_DJ_MODE_ENABLED,
+            depends_on_value=True,
+        ),
+        ConfigEntry(
+            key=CONF_DJ_ADAPTIVE_TRANSITIONS,
+            type=ConfigEntryType.BOOLEAN,
+            default_value=False,
+            category=CATEGORY_DJ_MODE,
+            depends_on=CONF_DJ_MODE_ENABLED,
+            depends_on_value=True,
+        ),
+        ConfigEntry(
+            key=CONF_DJ_BPM_SYNC,
+            type=ConfigEntryType.BOOLEAN,
+            default_value=False,
+            category=CATEGORY_DJ_MODE,
+            depends_on=CONF_DJ_MODE_ENABLED,
+            depends_on_value=True,
+        ),
+        ConfigEntry(
+            key=CONF_DJ_INTRO_SKIP_MODE,
+            type=ConfigEntryType.STRING,
+            default_value="off",
+            options=[
+                ConfigValueOption("off"),
+                ConfigValueOption("silence"),
+                ConfigValueOption("quiet_intro"),
+                ConfigValueOption("aggressive"),
+                ConfigValueOption("drum_beat"),
+            ],
+            category=CATEGORY_DJ_MODE,
+            depends_on=CONF_DJ_MODE_ENABLED,
+            depends_on_value=True,
+        ),
+        ConfigEntry(
+            key=CONF_DJ_INTRO_SKIP_MAX_SECONDS,
+            type=ConfigEntryType.INTEGER,
+            default_value=20,
+            range=(5, 45),
+            category=CATEGORY_DJ_MODE,
+            depends_on=CONF_DJ_MODE_ENABLED,
+            depends_on_value=True,
+        ),
+        ConfigEntry(
+            key=CONF_DJ_OUTRO_TRIM_MODE,
+            type=ConfigEntryType.STRING,
+            default_value="off",
+            options=[
+                ConfigValueOption("off"),
+                ConfigValueOption("silence"),
+                ConfigValueOption("energy_drop"),
+            ],
+            category=CATEGORY_DJ_MODE,
+            depends_on=CONF_DJ_MODE_ENABLED,
+            depends_on_value=True,
+        ),
+    )
 
 
 def _volume_normalization_entry(*, per_queue: bool) -> ConfigEntry:

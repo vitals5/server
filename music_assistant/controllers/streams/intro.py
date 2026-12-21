@@ -19,6 +19,7 @@ from music_assistant.constants import (
     CONF_PLAYER_QUEUES,
 )
 from music_assistant.controllers.streams.drum_beat import DrumBeatDetector
+from music_assistant.helpers.dj_mode import dj_mode_enabled
 
 if TYPE_CHECKING:
     import numpy as np
@@ -193,6 +194,8 @@ def intro_scan_for(
     mass: MusicAssistant, item: QueueItem, fmt: AudioFormat, speed: float
 ) -> IntroScan | None:
     """Only finite music tracks starting from zero can have their intro trimmed."""
+    if not dj_mode_enabled(mass):
+        return None
     mode = mass.config.get_raw_core_config_value(CONF_PLAYER_QUEUES, CONF_DJ_INTRO_SKIP_MODE, "off")
     if not isinstance(mode, str) or mode not in _THRESHOLDS:
         return None

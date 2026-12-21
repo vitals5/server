@@ -16,6 +16,7 @@ from music_assistant.constants import (
     DB_TABLE_AUDIO_ANALYSIS_FAILURES,
     DB_TABLE_SETTINGS,
 )
+from music_assistant.helpers.dj_mode import dj_mode_enabled
 from music_assistant.helpers.util import get_total_system_memory, meets_memory_target
 
 if TYPE_CHECKING:
@@ -313,7 +314,7 @@ FLOW_MASTER_LIMITER: Final = "alimiter=limit=0.95:attack=5:release=50:level=disa
 
 def flow_limiter_enabled(mass: MusicAssistant) -> bool:
     """Return whether continuous playback should limit peaks."""
-    return (
+    return dj_mode_enabled(mass) and (
         mass.config.get_raw_core_config_value(CONF_PLAYER_QUEUES, CONF_FLOW_MASTER_LIMITER, False)
         is True
     )

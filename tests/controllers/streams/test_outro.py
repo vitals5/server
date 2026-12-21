@@ -13,7 +13,11 @@ from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType
 from music_assistant_models.errors import QueueEmpty
 from music_assistant_models.media_items import AudioFormat
 
-from music_assistant.constants import CONF_CROSSFADE_DURATION, CONF_DJ_OUTRO_TRIM_MODE
+from music_assistant.constants import (
+    CONF_CROSSFADE_DURATION,
+    CONF_DJ_MODE_ENABLED,
+    CONF_DJ_OUTRO_TRIM_MODE,
+)
 from music_assistant.controllers.streams.outro import OutroDetector, outro_detector
 from tests.controllers.streams.transition_rig import (
     SAMPLE_SIZE,
@@ -34,7 +38,11 @@ async def _run_flow(
     audio, queue, mass = two_track_flow_audio(
         monkeypatch, next_item=second, load_next=[second, QueueEmpty], crossfade_allowed=allowed
     )
-    settings = {CONF_DJ_OUTRO_TRIM_MODE: mode, CONF_CROSSFADE_DURATION: 5}
+    settings = {
+        CONF_DJ_MODE_ENABLED: True,
+        CONF_DJ_OUTRO_TRIM_MODE: mode,
+        CONF_CROSSFADE_DURATION: 5,
+    }
     mass.config.get_raw_core_config_value.side_effect = lambda _core, key, default: settings.get(
         key, default
     )
@@ -102,7 +110,9 @@ def test_outro_excludes_non_music_and_short_tracks(
 ) -> None:
     """Only finite music items with a regular fade are eligible."""
     mass = MagicMock()
-    mass.config.get_raw_core_config_value.return_value = "silence"
+    mass.config.get_raw_core_config_value.side_effect = lambda _, key, _default: (
+        True if key == CONF_DJ_MODE_ENABLED else "silence"
+    )
     item = flow_queue_item("a", "A", duration)
     item.media_type = media
     item.streamdetails.is_realtime = live

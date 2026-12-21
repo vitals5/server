@@ -60,6 +60,7 @@ from music_assistant.constants import (
     ATTR_DEVICE_PLAYBACK_STATE,
     ATTR_PLAY_ACTION_IN_PROGRESS,
     CONF_CROSSFADE_ON_SKIP,
+    CONF_DJ_MODE_ENABLED,
     CONF_ENTRY_PLAY_MEDIA_OVERRIDES_GROUP,
     CONF_PLAY_MEDIA_OVERRIDES_GROUP,
     CONF_PLAYER_QUEUE_IDS,
@@ -133,6 +134,7 @@ from music_assistant.controllers.webserver.helpers.auth_middleware import (
 )
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.config_entries import PLAYBACK_TARGET_TYPES
+from music_assistant.helpers.dj_mode import dj_mode_enabled
 from music_assistant.helpers.uri import parse_uri
 from music_assistant.models.music_provider import ProviderStreamLimitError
 from music_assistant.models.player import Player, PlayerMedia
@@ -415,7 +417,10 @@ class PlayerQueuesController(
         for queue_data in self._queue_data.values():
             queue = queue_data.queue
             self._resolve_default_toggles(queue_data)
-            if f"values/{CONF_CROSSFADE_ON_SKIP}" in changed_keys:
+            if changed_keys & {
+                f"values/{CONF_CROSSFADE_ON_SKIP}",
+                f"values/{CONF_DJ_MODE_ENABLED}",
+            }:
                 queue.crossfade_available = self.crossfade_available(queue.queue_id)
             queue.smart_fades_active = self.mass.streams.is_smart_fades_active(queue)
             queue.smart_shuffle_active = self.is_smart_shuffle_active(queue)
@@ -3593,6 +3598,7 @@ class PlayerQueuesController(
             and queue.flow_mode
             and queue.state == PlaybackState.PLAYING
             and queue.crossfade_enabled
+            and dj_mode_enabled(self.mass)
             and self.mass.config.get_effective_player_queue_config_value(
                 queue.queue_id, CONF_CROSSFADE_ON_SKIP, False
             )

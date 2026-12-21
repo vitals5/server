@@ -3,7 +3,14 @@
     "name": "Player Queues",
     "description": "Configuration of the core player queue management module"
   },
+  "config_categories": {
+    "dj_mode": "DJ Mode"
+  },
   "config_entries": {
+    "dj_mode_enabled": {
+      "label": "Enable DJ Mode",
+      "description": "Use the DJ settings below. Switching off restores regular playback and keeps your choices. Start a new stream to apply playback method and output changes."
+    },
     "autoplay_enabled": {
       "label": "Enable Autoplay by default",
       "description": "Each queue's player controls can still turn it on or off individually."

@@ -168,6 +168,7 @@ from music_assistant.helpers.audio import (
     get_mime_type,
     pcm_container_bit_depth,
 )
+from music_assistant.helpers.dj_mode import dj_mode_enabled
 from music_assistant.helpers.ffmpeg import (
     CACHE_ATTR_FFMPEG_VERSION,
     CACHE_ATTR_LIBSOXR_PRESENT,
@@ -504,6 +505,8 @@ class StreamsController(CoreController):
 
     async def trigger_flow_skip(self, queue_id: str, next_item: QueueItem) -> bool:
         """Request a manual transition from the producer of this queue's live log."""
+        if not dj_mode_enabled(self.mass):
+            return False
         data = self.mass.player_queues.queue_data_or_none(queue_id)
         if data is None or not isinstance(log := data.flow_mode_stream_log, FlowLog):
             return False

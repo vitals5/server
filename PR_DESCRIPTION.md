@@ -1,6 +1,6 @@
-# Home Assistant Party Edition
+# Home Assistant DJ Mode
 
-Use `build/ha-party-edition` for combined testing and add-on releases.
+Use `build/ha-dj-mode` for combined testing and add-on releases.
 The outro branch starts at `dev` (`d37a863e0`). The adaptive branch stacks
 on the preset change at `8c3c93f39`. Review it against that preset commit,
 then target upstream dev once the preset change has landed. The combined
@@ -17,10 +17,13 @@ build also includes the 250 Hz phase correction from `b566385ce`.
 
 ## Playback settings
 
-Open **Settings → Playback → Crossfade**. The initial defaults preserve
-normal playback. Enable regular crossfade for blended transitions. The
-global skip setting applies at the next play start. An individual queue
-can override it. Enabling skip fades selects continuous playback when
+Open **Settings → Playback → DJ Mode** and select **Enable DJ Mode**.
+The switch defaults to off, including on upgrade. All eight DJ options
+are hidden and inactive while off. Their values and per-queue skip overrides
+are retained. The next stream uses the stored playback method and output
+settings. Regular crossfade and its duration remain under **Playback →
+Crossfade**. Enable crossfade for blended transitions. An individual
+queue can override the global skip setting when DJ Mode is on. Enabling skip fades selects continuous playback when
 supported and leaves the saved playback method intact. Audio already
 buffered at the speaker can delay a skip by roughly 2–10 seconds.
 
@@ -68,7 +71,7 @@ All three new controls default to off.
 
 ## Verification and release
 
-The combined test in `tests/controllers/streams/test_party_flow.py`
+The combined test in `tests/controllers/streams/test_dj_mode_flow.py`
 exercises real FFmpeg mixing, the limiter, intro detection and progress
 tracking for natural, early and manual transitions. It covers both
 cached tempos and missing analysis, including a 126 to 120 BPM transition

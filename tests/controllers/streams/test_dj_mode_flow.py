@@ -8,18 +8,25 @@ from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
+from music_assistant_models.enums import CrossfadeMode
 from music_assistant_models.errors import QueueEmpty
 
 from music_assistant.constants import (
     CONF_CROSSFADE_DURATION,
+    CONF_CROSSFADE_ON_SKIP,
     CONF_DJ_ADAPTIVE_TRANSITIONS,
     CONF_DJ_BPM_SYNC,
     CONF_DJ_INTRO_SKIP_MODE,
+    CONF_DJ_MODE_ENABLED,
     CONF_DJ_OUTRO_TRIM_MODE,
     CONF_DJ_TRANSITION_PRESET,
     CONF_FLOW_MASTER_LIMITER,
 )
 from music_assistant.controllers.streams import StreamsController
+from music_assistant.controllers.streams.constants import flow_limiter_enabled
+from music_assistant.controllers.streams.intro import intro_scan_for
+from music_assistant.controllers.streams.outro import outro_detector
+from music_assistant.controllers.streams.smart_fades.dj import adaptive_enabled, transition_preset
 from music_assistant.controllers.streams.smart_fades.fades import StandardCrossFade
 from tests.controllers.streams.transition_rig import (
     SAMPLE_SIZE,
@@ -34,7 +41,7 @@ if TYPE_CHECKING:
     from music_assistant.controllers.streams.audio import StreamsAudio
 
 
-def _party_setup(
+def _dj_mode_setup(
     monkeypatch: pytest.MonkeyPatch, *, manual: bool
 ) -> tuple[StreamsAudio, SimpleNamespace, MagicMock, SimpleNamespace, SimpleNamespace]:
     """Keep the real mixer and feed it two music items with an optional manual cut."""
@@ -88,8 +95,9 @@ async def test_preset_skips_intro_and_limits_peaks(
     monkeypatch: pytest.MonkeyPatch, mode: str, preset: str, duration: int, *, manual: bool
 ) -> None:
     """The configured transition must keep the 200 ms preroll and media clock."""
-    audio, queue, mass, first, target = _party_setup(monkeypatch, manual=manual)
+    audio, queue, mass, first, target = _dj_mode_setup(monkeypatch, manual=manual)
     settings = {
+        CONF_DJ_MODE_ENABLED: True,
         CONF_CROSSFADE_DURATION: duration,
         CONF_DJ_TRANSITION_PRESET: preset,
         CONF_DJ_INTRO_SKIP_MODE: mode,
@@ -145,12 +153,13 @@ async def test_preset_skips_intro_and_limits_peaks(
         (True, None, "echo_out", 1.0),
     ],
 )
-async def test_adaptive_party_flow(
+async def test_adaptive_dj_mode_flow(
     monkeypatch: pytest.MonkeyPatch, *, manual: bool, bpm_b: float | None, preset: str, ratio: float
 ) -> None:
     """Combine early endings, Smart Fades tempos, drum detection and peak limiting."""
-    audio, queue, mass, first, target = _party_setup(monkeypatch, manual=manual)
+    audio, queue, mass, first, target = _dj_mode_setup(monkeypatch, manual=manual)
     settings = {
+        CONF_DJ_MODE_ENABLED: True,
         CONF_CROSSFADE_DURATION: 5,
         CONF_DJ_ADAPTIVE_TRANSITIONS: True,
         CONF_DJ_BPM_SYNC: True,
@@ -216,3 +225,46 @@ async def test_adaptive_party_flow(
         output[round(start * SAMPLE_SIZE) : round((start + overlap) * SAMPLE_SIZE)], dtype="<i2"
     )
     assert 0 < np.max(np.abs(mixed)) <= 31131
+
+
+@pytest.mark.parametrize(
+    "regular", [CrossfadeMode.STANDARD_CROSSFADE, CrossfadeMode.SMART_CROSSFADE]
+)
+async def test_master_bypasses_saved_dj_preferences(regular: CrossfadeMode) -> None:
+    """Disabling DJ Mode restores ordinary crossfades even with every preference saved."""
+    mass = MagicMock()
+    preferences = {
+        CONF_DJ_MODE_ENABLED: False,
+        CONF_CROSSFADE_ON_SKIP: True,
+        CONF_FLOW_MASTER_LIMITER: True,
+        CONF_DJ_TRANSITION_PRESET: "club_bass_swap",
+        CONF_DJ_INTRO_SKIP_MODE: "aggressive",
+        CONF_DJ_OUTRO_TRIM_MODE: "energy_drop",
+        CONF_DJ_ADAPTIVE_TRANSITIONS: True,
+        CONF_DJ_BPM_SYNC: True,
+    }
+    mass.config.get_raw_core_config_value.side_effect = lambda _, key, default: preferences.get(
+        key, default
+    )
+    mass.config.get_effective_player_queue_config_value.return_value = regular
+    queue = MagicMock(crossfade_enabled=True)
+    mass.streams.mass = mass
+    mass.streams.smart_fades_available = True
+    item = cast("Any", flow_queue_item("a", "A", 40))
+    assert StreamsController.get_crossfade_mode(mass.streams, queue) == regular
+    assert not await StreamsController.trigger_flow_skip(mass.streams, "queue-1", item)
+    mass.player_queues.queue_data_or_none.assert_not_called()
+    assert not flow_limiter_enabled(mass)
+    assert not adaptive_enabled(mass)
+    assert transition_preset(mass) == "standard"
+    assert intro_scan_for(mass, item, TEST_PCM_FORMAT, 1) is None
+    assert outro_detector(mass, item, regular, TEST_PCM_FORMAT, 1) is None
+    preferences[CONF_DJ_MODE_ENABLED] = True
+    assert flow_limiter_enabled(mass)
+    assert adaptive_enabled(mass)
+    assert transition_preset(mass) == "club_bass_swap"
+    assert intro_scan_for(mass, item, TEST_PCM_FORMAT, 1) is not None
+    assert outro_detector(mass, item, regular, TEST_PCM_FORMAT, 1) is not None
+    assert (
+        StreamsController.get_crossfade_mode(mass.streams, queue) == CrossfadeMode.SMART_CROSSFADE
+    )

@@ -619,6 +619,7 @@ def test_skip_crossfade_follows_playback_owner_and_restores_method(stored: Playb
     mass = player.mass
     mass.players.get_playback_owner.return_value = MagicMock(player_id="group")
     mass.player_queues.queue_id_for.side_effect = {"speaker": "own", "group": "shared"}.__getitem__
+    mass.config.get_raw_core_config_value.return_value = True
     choices = {"shared": True, "own": False}
     mass.config.get_effective_player_queue_config_value.side_effect = (
         lambda queue_id, key, default: (
@@ -632,6 +633,10 @@ def test_skip_crossfade_follows_playback_owner_and_restores_method(stored: Playb
     assert protocol.playback_method is stored
     choices["own"] = True
     assert protocol.flow_mode
+    mass.config.get_raw_core_config_value.return_value = False
+    assert protocol.playback_method is stored
+    mass.config.get_raw_core_config_value.return_value = True
+    assert protocol.playback_method is PlaybackMethod.CONTINUOUS
     choices["own"] = False
     assert protocol.playback_method is stored
     assert protocol.config.get_value(CONF_PLAYBACK_METHOD) == stored

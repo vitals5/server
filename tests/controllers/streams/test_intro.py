@@ -14,7 +14,7 @@ from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType
 from music_assistant_models.errors import QueueEmpty
 from music_assistant_models.media_items import AudioFormat
 
-from music_assistant.constants import CONF_DJ_INTRO_SKIP_MODE
+from music_assistant.constants import CONF_DJ_INTRO_SKIP_MODE, CONF_DJ_MODE_ENABLED
 from music_assistant.controllers.streams.intro import IntroScan, intro_scan_for
 from tests.controllers.streams.transition_rig import TEST_PCM_FORMAT as PCM
 from tests.controllers.streams.transition_rig import flow_queue_item, two_track_flow_audio
@@ -66,9 +66,10 @@ async def test_intro_preserves_attack(encoding: ContentType, depth: int) -> None
 
 def _config(mode: str = "quiet_intro") -> Any:
     mass = MagicMock()
-    mass.config.get_raw_core_config_value.side_effect = lambda _core, key, default: (
-        mode if key == CONF_DJ_INTRO_SKIP_MODE else default
-    )
+    mass.config.get_raw_core_config_value.side_effect = lambda _core, key, default: {
+        CONF_DJ_MODE_ENABLED: True,
+        CONF_DJ_INTRO_SKIP_MODE: mode,
+    }.get(key, default)
     return mass
 
 

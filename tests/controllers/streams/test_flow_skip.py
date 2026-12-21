@@ -12,6 +12,7 @@ import pytest
 from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import AudioError, QueueEmpty
 
+from music_assistant.constants import CONF_DJ_MODE_ENABLED
 from music_assistant.controllers.streams import StreamsController
 from music_assistant.controllers.streams.flow_skip import FlowLog
 from music_assistant.controllers.streams.smart_fades.models import CrossfadeTimingInfo
@@ -33,6 +34,9 @@ async def _rapid_skip(
     audio: StreamsAudio, mass: Any, queue: SimpleNamespace, target: SimpleNamespace
 ) -> None:
     """Reject live input and supersede two pending targets before any further PCM."""
+    mass.config.get_raw_core_config_value.side_effect = lambda _, key, default: (
+        True if key == CONF_DJ_MODE_ENABLED else default
+    )
     mass.streams.mass = mass
     mass.streams.audio = audio
     data = mass.player_queues.queue_data.return_value

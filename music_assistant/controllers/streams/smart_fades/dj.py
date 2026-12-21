@@ -10,6 +10,7 @@ from music_assistant.constants import (
     CONF_DJ_TRANSITION_PRESET,
     CONF_PLAYER_QUEUES,
 )
+from music_assistant.helpers.dj_mode import dj_mode_enabled
 
 if TYPE_CHECKING:
     from music_assistant.mass import MusicAssistant
@@ -20,6 +21,8 @@ QUICK_CUT_SECONDS = 1.5
 
 def transition_preset(mass: MusicAssistant) -> str:
     """Resolve the global preset, treating unknown values as the original mode."""
+    if not dj_mode_enabled(mass):
+        return "standard"
     value = mass.config.get_raw_core_config_value(
         CONF_PLAYER_QUEUES, CONF_DJ_TRANSITION_PRESET, "standard"
     )
@@ -28,7 +31,7 @@ def transition_preset(mass: MusicAssistant) -> str:
 
 def adaptive_enabled(mass: MusicAssistant) -> bool:
     """Check the adaptive setting independently of the fallback preset."""
-    return (
+    return dj_mode_enabled(mass) and (
         mass.config.get_raw_core_config_value(
             CONF_PLAYER_QUEUES, CONF_DJ_ADAPTIVE_TRANSITIONS, False
         )

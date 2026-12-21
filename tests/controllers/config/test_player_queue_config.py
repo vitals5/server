@@ -12,6 +12,9 @@ from music_assistant_models.enums import ConfigEntryType
 
 from music_assistant.constants import (
     CONF_CROSSFADE_ON_SKIP,
+    CONF_DJ_INTRO_SKIP_MAX_SECONDS,
+    CONF_DJ_MODE_ENABLED,
+    CONF_DJ_TRANSITION_PRESET,
     CONF_ENTRY_CROSSFADE_DURATION,
     CONF_PLAYER_QUEUES,
 )
@@ -175,10 +178,10 @@ async def test_skip_crossfade_inherits_the_global_boolean_and_preserves_override
     core = await config.get_core_config_for_api(CONF_PLAYER_QUEUES)
     entry = core.values[key]
     assert entry.type == ConfigEntryType.BOOLEAN
-    assert entry.category == "crossfade"
+    assert entry.category == "dj_mode"
     assert entry.default_value is False
     assert not entry.requires_reload
-    await config.save_core_config(CONF_PLAYER_QUEUES, {key: True})
+    await config.save_core_config(CONF_PLAYER_QUEUES, {CONF_DJ_MODE_ENABLED: True, key: True})
     queue = await config.get_player_queue_config_for_api(queue_id)
     assert queue.values[key].default_value is True
     assert queue.values[key].requires_reload
@@ -194,3 +197,29 @@ async def test_skip_crossfade_inherits_the_global_boolean_and_preserves_override
     await config.save_player_queue_config(queue_id, {key: True})
     assert config.get_effective_player_queue_config_value(queue_id, key) is True
     assert config.get_effective_player_queue_config_value("another", key) is False
+
+
+async def test_dj_mode_retains_values_when_toggled(mass: MusicAssistant) -> None:
+    """Save through the real settings API and re-open both forms."""
+    config = mass.config
+    await config.save_core_config(
+        CONF_PLAYER_QUEUES,
+        {
+            CONF_DJ_MODE_ENABLED: True,
+            CONF_DJ_TRANSITION_PRESET: "club_bass_swap",
+            CONF_DJ_INTRO_SKIP_MAX_SECONDS: 36,
+        },
+    )
+    await config.save_player_queue_config("dj-test", {CONF_CROSSFADE_ON_SKIP: True})
+    for enabled in (False, True):
+        await config.save_core_config(CONF_PLAYER_QUEUES, {CONF_DJ_MODE_ENABLED: enabled})
+        core = await config.get_core_config_for_api(CONF_PLAYER_QUEUES)
+        assert core.values[CONF_DJ_MODE_ENABLED].value is enabled
+        assert (
+            core.values[CONF_DJ_TRANSITION_PRESET].dependency_met(core.values.values()) is enabled
+        )
+        assert core.values[CONF_DJ_TRANSITION_PRESET].value == "club_bass_swap"
+        assert core.values[CONF_DJ_INTRO_SKIP_MAX_SECONDS].value == 36
+        queue = await config.get_player_queue_config_for_api("dj-test")
+        assert queue.values[CONF_CROSSFADE_ON_SKIP].hidden is not enabled
+        assert queue.values[CONF_CROSSFADE_ON_SKIP].value is True

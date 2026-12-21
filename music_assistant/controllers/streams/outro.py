@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from music_assistant_models.enums import ContentType, CrossfadeMode, MediaType
 
 from music_assistant.constants import CONF_DJ_OUTRO_TRIM_MODE, CONF_PLAYER_QUEUES
+from music_assistant.helpers.dj_mode import dj_mode_enabled
 
 if TYPE_CHECKING:
     from music_assistant_models.media_items import AudioFormat
@@ -95,6 +96,8 @@ def outro_detector(
     mass: MusicAssistant, item: QueueItem, mode: CrossfadeMode, pcm: AudioFormat, speed: float
 ) -> OutroDetector | None:
     """Only finite music items in a blending flow can end early."""
+    if not dj_mode_enabled(mass):
+        return None
     value = mass.config.get_raw_core_config_value(
         CONF_PLAYER_QUEUES, CONF_DJ_OUTRO_TRIM_MODE, "off"
     )

@@ -20,6 +20,15 @@ from music_assistant_models.enums import (
 from music_assistant.constants import (
     CONF_CROSSFADE_DURATION,
     CONF_CROSSFADE_MODE,
+    CONF_CROSSFADE_ON_SKIP,
+    CONF_DJ_ADAPTIVE_TRANSITIONS,
+    CONF_DJ_BPM_SYNC,
+    CONF_DJ_INTRO_SKIP_MAX_SECONDS,
+    CONF_DJ_INTRO_SKIP_MODE,
+    CONF_DJ_MODE_ENABLED,
+    CONF_DJ_OUTRO_TRIM_MODE,
+    CONF_DJ_TRANSITION_PRESET,
+    CONF_FLOW_MASTER_LIMITER,
     CONF_VALUE_DISABLED,
     CONF_VALUE_ENABLED,
     CONF_VALUE_GLOBAL,
@@ -32,6 +41,7 @@ from music_assistant.controllers.player_queues.config import (
     CATEGORY_CLICK_ACTIONS,
     CATEGORY_CROSSFADE,
     CATEGORY_DEFAULT_ENQUEUE_OPTION,
+    CATEGORY_DJ_MODE,
     CATEGORY_ITEMS_TO_SELECT,
     CATEGORY_PLAYBACK,
     CATEGORY_SMART_SHUFFLE,
@@ -188,6 +198,7 @@ def test_core_config_entries_section_order() -> None:
         CATEGORY_AVOID_REPEATS,
         CATEGORY_AUTOPLAY,
         CATEGORY_CROSSFADE,
+        CATEGORY_DJ_MODE,
         CATEGORY_VOLUME_NORMALIZATION,
         CATEGORY_PLAYBACK,
     ]
@@ -408,3 +419,34 @@ def test_queue_config_similar_artists_autoplay_needs_a_provider() -> None:
     autoplay = _by_key(queue_config_entries(mass))[CONF_AUTOPLAY_MODE]
     option = next(opt for opt in autoplay.options if opt.value == "similar_artists")
     assert option.disabled is False
+
+
+def test_dj_mode_groups_only_global_dj_controls() -> None:
+    """All DJ controls depend directly on the single global switch."""
+    mass = _mass(similar_tracks=True, smart_fades=True)
+    by_key = _by_key(core_config_entries(mass))
+    master = by_key[CONF_DJ_MODE_ENABLED]
+    assert master.type == ConfigEntryType.BOOLEAN
+    assert master.depends_on is None
+    assert master.default_value is False
+    keys = {
+        CONF_CROSSFADE_ON_SKIP,
+        CONF_DJ_ADAPTIVE_TRANSITIONS,
+        CONF_DJ_BPM_SYNC,
+        CONF_DJ_TRANSITION_PRESET,
+        CONF_DJ_INTRO_SKIP_MODE,
+        CONF_DJ_INTRO_SKIP_MAX_SECONDS,
+        CONF_DJ_OUTRO_TRIM_MODE,
+        CONF_FLOW_MASTER_LIMITER,
+    }
+    assert {k for k, entry in by_key.items() if entry.category == CATEGORY_DJ_MODE} == keys | {
+        CONF_DJ_MODE_ENABLED
+    }
+    for key in keys:
+        assert by_key[key].depends_on == CONF_DJ_MODE_ENABLED
+        assert by_key[key].depends_on_value is True
+    assert by_key[CONF_CROSSFADE_DURATION].category == CATEGORY_CROSSFADE
+    assert by_key[CONF_CROSSFADE_DURATION].depends_on is None
+    queue = _by_key(queue_config_entries(mass))
+    assert CONF_DJ_MODE_ENABLED not in queue
+    assert queue.keys() & keys == {CONF_CROSSFADE_ON_SKIP}
