@@ -58,6 +58,20 @@
       "label": "Flow master limiter",
       "description": "Limit peaks in continuous playback to 95% of full scale to prevent clipping during transitions and mixed playlists. Applies from the next stream start."
     },
+    "dj_intro_skip_mode": {
+      "label": "Skip quiet intros",
+      "description": "In continuous playback, skip quiet openings of subsequent music tracks. Keep 200 ms before the first sustained sound. Scanning can delay a transition by up to 2.5 seconds.",
+      "options": {
+        "off": "Off",
+        "silence": "Silence (-40 dBFS)",
+        "quiet_intro": "Quiet intro (-22 dBFS)",
+        "aggressive": "Aggressive (-16 dBFS)"
+      }
+    },
+    "dj_intro_skip_max_seconds": {
+      "label": "Maximum intro scan (seconds)",
+      "description": "Scan at most a quarter of the track and never more than this many seconds."
+    },
     "crossfade_mode": {
       "label": "Crossfade mode",
       "description": "Crossfade overlaps the end of each track with the start of the next, so playback flows without gaps or abrupt cuts. Choose the type of crossfade here; turn crossfade on or off from the player controls. A player crossfades with the \"Continuous stream\" playback method, and with \"Track by track, queued on the player\" where the player supports it.\n\nSmart crossfade picks a transition that suits each pair of tracks, such as a beatmatched blend or a long fade over a quiet ending. It needs the smart fades analysis provider on a capable system and falls back to standard when unavailable.",
