@@ -380,6 +380,7 @@ class StandardCrossFade(SmartFade):
         """
         super().__init__(logger)
         self.preset = preset if preset in DJ_PRESETS else "standard"
+        self.bass_handoff: float | None = None
         self.crossfade_duration = (
             min(crossfade_duration, QUICK_CUT_SECONDS)
             if preset == "quick_cut"
@@ -537,7 +538,11 @@ class StandardCrossFade(SmartFade):
         """Keep the original sample-based filter for standard crossfades."""
         if self.preset == "standard":
             return super()._get_ffmpeg_filters(input_fadein_label, input_fadeout_label)
-        return [build_dj_crossfade_filter(self.timing_info.crossfade_duration, self.preset)]
+        return [
+            build_dj_crossfade_filter(
+                self.timing_info.crossfade_duration, self.preset, self.bass_handoff
+            )
+        ]
 
 
 class VoiceOverFade(SmartFade):

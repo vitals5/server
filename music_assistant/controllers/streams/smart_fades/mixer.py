@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, cast
 from music_assistant_models.enums import CrossfadeMode
 
 from music_assistant.controllers.streams.audio_analysis import SMART_FADES_ANALYSIS_DOMAIN
+from music_assistant.controllers.streams.smart_fades.dj import bass_handoff
 from music_assistant.controllers.streams.smart_fades.fades import (
     SmartCrossFade,
     SmartFade,
@@ -106,6 +107,20 @@ class SmartFadesMixer:
                 fade_out_analysis=fade_out_analysis,
                 preset=preset,
             )
+            if preset == "club_bass_swap":
+                try:
+                    row = await self.streams.audio_analysis.get_audio_analysis(
+                        fade_in_streamdetails.item_id,
+                        fade_in_streamdetails.provider,
+                        priority=(SMART_FADES_ANALYSIS_DOMAIN,),
+                    )
+                    smart_fade.bass_handoff = bass_handoff(
+                        smart_fade.timing_info.crossfade_duration,
+                        row,
+                        fade_in_streamdetails.seek_position,
+                    )
+                except Exception as err:  # noqa: BLE001 - optional beat information
+                    self.logger.debug("Using timed bass swap: %s", err)
         return smart_fade
 
     async def mix(

@@ -11,8 +11,12 @@ from music_assistant_models.enums import ContentType
 from music_assistant_models.media_items import AudioFormat
 
 from music_assistant.controllers.streams.smart_fades import fades
-from music_assistant.controllers.streams.smart_fades.dj import build_dj_crossfade_filter
+from music_assistant.controllers.streams.smart_fades.dj import (
+    bass_handoff,
+    build_dj_crossfade_filter,
+)
 from music_assistant.controllers.streams.smart_fades.fades import StandardCrossFade
+from music_assistant.models.audio_analysis import AudioAnalysisData
 
 PCM = AudioFormat(content_type=ContentType.PCM_F32LE, sample_rate=44100, bit_depth=32, channels=2)
 PRESETS = ("standard", "club_bass_swap", "quick_cut", "echo_out")
@@ -33,8 +37,9 @@ def test_graph(preset: str) -> None:
     if preset == "club_bass_swap":
         assert "amix=inputs=4" in graph
         assert graph.count("pass=f=250") == 4
-        assert "afade=t=out:st=0:d=2:curve=hsin[bass_a]" in graph
-        assert "afade=t=in:st=0:d=2:curve=hsin[bass_b]" in graph
+        assert "afade=t=out:st=0.666666667:d=0.666666667:curve=hsin[bass_a]" in graph
+        assert "afade=t=in:st=0.666666667:d=0.666666667:curve=hsin[bass_b]" in graph
+        assert "afade=t=in:st=0:d=2:curve=tri[high_b]" in graph
         assert build_dj_crossfade_filter(0.49, preset) == build_dj_crossfade_filter(
             0.49, "standard"
         )
@@ -110,7 +115,7 @@ async def test_bass_swap_follows_full_overlap(seconds: int) -> None:
         # 80 ms contains four cycles of the 50 Hz tone.
         window = samples[center - 320 : center + 320]
         gain = np.sqrt(np.mean(window**2, axis=0))
-        incoming = np.sin(np.pi * position / 2) ** 2
+        incoming = np.sin(np.pi * np.clip(3 * position - 1, 0, 1) / 2) ** 2
         assert gain.sum() == pytest.approx(0.3 / np.sqrt(2), rel=0.06)
         assert gain[1] / gain.sum() == pytest.approx(incoming, abs=0.025)
     assert fade.preset == "club_bass_swap"
@@ -128,3 +133,28 @@ async def test_bass_swap_keeps_the_crossover_frequency() -> None:
     assert len(samples) == len(signal)
     assert np.std(samples) == pytest.approx(np.std(signal), rel=0.03)
     assert fade.preset == "club_bass_swap"
+
+
+async def test_bass_handoff_finishes_on_incoming_bar() -> None:
+    """Keep A's kick early and let B take the chosen downbeat without a second kick."""
+    row = AudioAnalysisData(downbeats=[0.1, 2.1, 4.1, 6.1, 8.1])
+    assert bass_handoff(8, row) == 6.1
+    assert bass_handoff(8, row, 2.0) == pytest.approx(6.1)
+    assert bass_handoff(8, None) is None
+    assert bass_handoff(8, row, 9.0) is None
+    fmt = AudioFormat(
+        content_type=ContentType.PCM_F32LE, sample_rate=8000, bit_depth=32, channels=2
+    )
+    t = np.arange(64000) / 8000
+    tone = 0.4 * np.sin(2 * np.pi * 70 * t)
+    a = np.column_stack((tone, np.zeros_like(tone))).astype("<f4")
+    fade = StandardCrossFade(logging.getLogger(__name__), 8, preset="club_bass_swap")
+    fade.build(a.nbytes, a.nbytes, fmt)
+    fade.bass_handoff = bass_handoff(8, row)
+    data = b"".join([part async for part in fade.apply(a.tobytes(), a[:, ::-1].tobytes(), fmt)])
+    samples = np.frombuffer(data, dtype="<f4").reshape(-1, 2)
+    assert samples.shape == a.shape
+    assert np.max(np.abs(samples[24000:24800, 1])) < 0.005
+    assert np.max(np.abs(samples[48800:49600, 0])) < 0.005
+    assert np.std(samples[48800:49600, 1]) == pytest.approx(0.4 / np.sqrt(2), rel=0.02)
+    assert np.max(np.abs(samples.sum(axis=1) - tone)) < 0.001
