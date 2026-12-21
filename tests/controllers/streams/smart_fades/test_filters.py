@@ -53,7 +53,7 @@ def test_streaming_crossfade_blends_the_exact_overlap() -> None:
     assert filter_strings == [
         "[fadeout]afade=t=out:start_sample=0:nb_samples=441000:curve=qsin[xfade_out]",
         "[fadein]afade=t=in:start_sample=0:nb_samples=441000:curve=qsin[xfade_in]",
-        "[xfade_out][xfade_in]amix=inputs=2:normalize=0",
+        "[xfade_out][xfade_in]amix=inputs=2:dropout_transition=0:normalize=0",
     ]
 
 
@@ -67,7 +67,7 @@ def test_streaming_crossfade_limits_its_mix_on_request() -> None:
 
     assert limited_strings[:2] == plain_strings[:2]
     assert limited_strings[2] == (
-        "[xfade_out][xfade_in]amix=inputs=2:normalize=0,"
+        "[xfade_out][xfade_in]amix=inputs=2:dropout_transition=0:normalize=0,"
         "alimiter=limit=-0.5dB:level=false:latency=true"
     )
 
@@ -99,7 +99,7 @@ def test_streaming_crossfade_positions_the_blend() -> None:
         "atrim=end_sample=1323000[xfade_out]",
         "[fadein]afade=t=in:start_sample=0:nb_samples=441000:curve=qsin,"
         "adelay=882000S:all=1[xfade_in]",
-        "[xfade_out][xfade_in]amix=inputs=2:normalize=0",
+        "[xfade_out][xfade_in]amix=inputs=2:dropout_transition=0:normalize=0",
     ]
 
 

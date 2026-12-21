@@ -1,0 +1,89 @@
+"""Fixed overlap presets, real FFmpeg rendering and fallback."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import AsyncGenerator
+
+import numpy as np
+import pytest
+from music_assistant_models.enums import ContentType
+from music_assistant_models.media_items import AudioFormat
+
+from music_assistant.controllers.streams.smart_fades import fades
+from music_assistant.controllers.streams.smart_fades.dj import build_dj_crossfade_filter
+from music_assistant.controllers.streams.smart_fades.fades import StandardCrossFade
+
+PCM = AudioFormat(content_type=ContentType.PCM_F32LE, sample_rate=44100, bit_depth=32, channels=2)
+PRESETS = ("standard", "club_bass_swap", "quick_cut", "echo_out")
+
+
+def _tone(phase: float) -> bytes:
+    """Two seconds with energy above and below the crossover."""
+    t = np.arange(2 * PCM.sample_rate) / PCM.sample_rate
+    signal = 0.2 * (np.sin(2 * np.pi * 100 * t + phase) + np.sin(2 * np.pi * 2000 * t + phase))
+    return np.repeat(signal.astype("<f4"), 2).tobytes()
+
+
+@pytest.mark.parametrize("preset", PRESETS)
+def test_graph(preset: str) -> None:
+    """Do not attenuate summing buses or boost the remaining voice."""
+    graph = build_dj_crossfade_filter(2, preset)
+    assert "dropout_transition=0:normalize=0" in graph
+    if preset == "club_bass_swap":
+        assert "amix=inputs=4" in graph
+        assert graph.count("pass=f=250") == 4
+        assert "afade=t=in:st=1:d=1:curve=qsin" in graph
+        assert build_dj_crossfade_filter(0.49, preset) == build_dj_crossfade_filter(
+            0.49, "standard"
+        )
+    elif preset == "quick_cut":
+        assert "d=1.5:curve=exp" in graph
+        assert "d=1.5:curve=log" in graph
+    elif preset == "echo_out":
+        assert "aecho=0.8:0.88:350:0.45" in graph
+        assert "afade=t=in:st=0:d=0.3" in graph
+    else:
+        assert graph.count("curve=qsin") == 2
+
+
+@pytest.mark.parametrize("preset", PRESETS)
+async def test_real_render(preset: str, caplog: pytest.LogCaptureFixture) -> None:
+    """Check that the planned and rendered timeline agree, including unblended audio."""
+    a, b = _tone(0), _tone(1)
+    fade = StandardCrossFade(logging.getLogger(__name__), 2, preset=preset)
+    fade.build(len(a), len(b), PCM)
+    output = b"".join([part async for part in fade.apply(a, b, PCM)])
+    duration = 1.5 if preset == "quick_cut" else 2
+    assert fade.timing_info.crossfade_duration == duration
+    assert "dropout_transition=0:normalize=0" in ";".join(fade._get_ffmpeg_filters())
+    assert len(output) == (4 - duration) * PCM.pcm_sample_size
+    samples = np.frombuffer(output, dtype="<f4")
+    assert np.isfinite(samples).all()
+    assert np.max(np.abs(samples)) > 0.1
+    assert all(record.levelno < logging.WARNING for record in caplog.records)
+    if preset == "quick_cut":
+        half = PCM.pcm_sample_size // 2
+        assert output[:half] == a[:half]
+        assert output[-half:] == b[-half:]
+
+
+async def test_nonzero_exit_replays_overlap_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Feed a fragmented head and fail the DJ graph in the real process."""
+    a, b = _tone(0), _tone(1)
+
+    async def head() -> AsyncGenerator[bytes]:
+        yield b[:8000]
+        yield b[8000:]
+
+    async def mix(preset: str) -> bytes:
+        fade = StandardCrossFade(logging.getLogger(__name__), 1, preset=preset)
+        fade.build(len(a), len(b), PCM)
+        return b"".join([part async for part in fade.apply(a, head(), PCM)])
+
+    original = await mix("standard")
+    monkeypatch.setattr(fades, "build_dj_crossfade_filter", lambda *_: "unknown_dj_filter")
+    assert await mix("echo_out") == original
+    assert "using standard crossfade" in caplog.text
