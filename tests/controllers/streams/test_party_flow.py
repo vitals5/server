@@ -29,11 +29,19 @@ if TYPE_CHECKING:
 
 
 @pytest.mark.parametrize("mode", ["quiet_intro", "drum_beat"])
-@pytest.mark.parametrize("manual", [False, True])
-async def test_quick_cut_skips_intro_and_limits_peaks(
-    monkeypatch: pytest.MonkeyPatch, mode: str, *, manual: bool
+@pytest.mark.parametrize(
+    ("manual", "preset", "duration"),
+    [
+        (False, "quick_cut", 8),
+        (True, "quick_cut", 8),
+        (True, "club_bass_swap", 3),
+        (True, "club_bass_swap", 12),
+    ],
+)
+async def test_preset_skips_intro_and_limits_peaks(
+    monkeypatch: pytest.MonkeyPatch, mode: str, preset: str, duration: int, *, manual: bool
 ) -> None:
-    """The actual mixer must keep a 1.5 s blend, 200 ms preroll and the media clock."""
+    """The configured transition must keep the 200 ms preroll and media clock."""
     first = flow_queue_item("a", "A", 40)
     first.streamdetails.buffer.eof = not manual
     first.streamdetails.buffer.has_readers = False
@@ -49,8 +57,8 @@ async def test_quick_cut_skips_intro_and_limits_peaks(
         audio, "get_audio_buffer", AsyncMock(return_value=target.streamdetails.buffer)
     )
     settings = {
-        CONF_CROSSFADE_DURATION: 8,
-        CONF_DJ_TRANSITION_PRESET: "quick_cut",
+        CONF_CROSSFADE_DURATION: duration,
+        CONF_DJ_TRANSITION_PRESET: preset,
         CONF_DJ_INTRO_SKIP_MODE: mode,
         CONF_FLOW_MASTER_LIMITER: True,
     }
@@ -95,11 +103,12 @@ async def test_quick_cut_skips_intro_and_limits_peaks(
     assert len(log) == 2
     # The synthetic kick peaks one 20 ms hop after the keys-only section.
     skipped = 7.82 if mode == "drum_beat" else 7.8
-    assert log[1].seek_position == pytest.approx(skipped + 1.5)
-    assert log[1].seconds_streamed == pytest.approx(40 - skipped - 1.5)
+    overlap = 1.5 if preset == "quick_cut" else duration
+    assert log[1].seek_position == pytest.approx(skipped + overlap)
+    assert log[1].seconds_streamed == pytest.approx(40 - skipped - overlap)
     assert target.streamdetails.duration == pytest.approx(40)
     if manual:
         assert len(first_part) == SAMPLE_SIZE
         assert len(output) == round((40 - skipped) * SAMPLE_SIZE)
-        mix = np.frombuffer(output[: round(1.5 * SAMPLE_SIZE)], dtype="<i2")
+        mix = np.frombuffer(output[: round(overlap * SAMPLE_SIZE)], dtype="<i2")
         assert 30000 < np.max(np.abs(mix)) <= 31131

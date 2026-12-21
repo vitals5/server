@@ -21,7 +21,10 @@ supported and leaves the saved playback method intact. Audio already
 buffered at the speaker can delay a skip by roughly 2–10 seconds.
 
 - **Standard** uses the configured mode for natural transitions and the
-  standard overlap for manual skips. **Club bass swap** splits at 250 Hz.
+  standard overlap for manual skips. **Club bass swap** splits at 250 Hz
+  and blends both bass lines over the entire selected duration. At the
+  midpoint both bass lines play at half gain. Set the duration globally
+  under **Playback → Crossfade**, including when Smart Crossfade is selected.
   **Quick cut** caps the overlap at 1.5 seconds, including the outgoing
   tail collected on a skip. **Echo out** confines the echo to the overlap.
 - **Flow master limiter** limits peaks at 95% of full scale. Enable it before

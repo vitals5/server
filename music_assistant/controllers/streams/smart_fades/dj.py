@@ -30,13 +30,16 @@ def build_dj_crossfade_filter(duration: float, preset: str) -> str:
     d = f"{duration:.9f}".rstrip("0").rstrip(".")
     mix = "duration=longest:dropout_transition=0:normalize=0"
     if preset == "club_bass_swap" and duration >= 0.5:
-        h = f"{duration / 2:.9f}".rstrip("0").rstrip(".")
+        # Complementary half-sine curves move the bass across the entire overlap.
+        # Both tracks reach half gain at the midpoint, with no silent handoff.
+        # Single-pole filters sum without the cancellation at 250 Hz caused by
+        # the opposite phases of the default two-pole low and high passes.
         return (
             "[0:a]asplit=2[al][ah];[1:a]asplit=2[bl][bh];"
-            f"[al]lowpass=f=250,afade=t=out:st=0:d={h}:curve=qsin[bass_a];"
-            f"[ah]highpass=f=250,afade=t=out:st=0:d={d}:curve=tri[high_a];"
-            f"[bl]lowpass=f=250,afade=t=in:st={h}:d={h}:curve=qsin[bass_b];"
-            f"[bh]highpass=f=250,afade=t=in:st=0:d={d}:curve=tri[high_b];"
+            f"[al]lowpass=f=250:p=1,afade=t=out:st=0:d={d}:curve=hsin[bass_a];"
+            f"[ah]highpass=f=250:p=1,afade=t=out:st=0:d={d}:curve=tri[high_a];"
+            f"[bl]lowpass=f=250:p=1,afade=t=in:st=0:d={d}:curve=hsin[bass_b];"
+            f"[bh]highpass=f=250:p=1,afade=t=in:st=0:d={d}:curve=tri[high_b];"
             f"[bass_a][high_a][bass_b][high_b]amix=inputs=4:{mix}"
         )
     if preset == "echo_out":

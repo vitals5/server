@@ -19,7 +19,6 @@ from music_assistant_models.constants import PLAYER_CONTROL_NONE
 from music_assistant_models.enums import (
     ConfigEntryType,
     ContentType,
-    CrossfadeMode,
     MediaType,
     PlayerFeature,
 )
@@ -598,16 +597,14 @@ CONF_ENTRY_VOLUME_NORMALIZATION_TARGET = ConfigEntry(
 # duration setting offers.
 MIN_CROSSFADE_DURATION: Final[int] = 3
 
-# Crossfade duration is a global-only (queue controller) setting; it is read fresh per stream, so a
-# change applies on the next track (no reload needed — a reload of the queues core is disruptive).
+# The global duration also applies to fixed DJ presets when Smart Crossfade is selected.
+# Keep it visible for both modes. Changes apply at the next transition.
 CONF_ENTRY_CROSSFADE_DURATION = ConfigEntry(
     key=CONF_CROSSFADE_DURATION,
     type=ConfigEntryType.INTEGER,
     range=(MIN_CROSSFADE_DURATION, 15),
     default_value=8,
     category="crossfade",
-    depends_on=CONF_CROSSFADE_MODE,
-    depends_on_value=CrossfadeMode.STANDARD_CROSSFADE.value,
 )
 
 
