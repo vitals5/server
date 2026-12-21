@@ -33,11 +33,12 @@ jobs:
       - name: Generate version and build the server wheel
         id: vars
         run: |
-          echo "version=$(date -u +'%Y.%m.%d')-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          # Home Assistant must compare the build number numerically, including 9 -> 10.
+          echo "version=$(date -u +'%Y.%m.%d').${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
           wheel_version="0.0.0.dev${GITHUB_RUN_NUMBER}"
           echo "wheel_version=$wheel_version" >> "$GITHUB_OUTPUT"
           sed -i "s/^version = \"0.0.0\"/version = \"$wheel_version\"/" pyproject.toml
-          python -m pip install build
+          python -m pip install build awesomeversion==25.8.0
           python -m build --wheel
           wheel="dist/music_assistant-${wheel_version}-py3-none-any.whl"
           test -s "$wheel"
@@ -102,10 +103,37 @@ jobs:
           VERSION: ${{ steps.vars.outputs.version }}
         run: |
           config=music_assistant_fork/config.yaml
-          grep -q '^version: ' "$config"
-          sed -i "s/^version: .*/version: \"$VERSION\"/" "$config"
-          git diff --quiet -- "$config" && exit 0
+          changelog=music_assistant_fork/CHANGELOG.md
+          python - <<'PYTHON'
+          import os
+          import re
+          from pathlib import Path
+          from awesomeversion import AwesomeVersion
+
+          config = Path("music_assistant_fork/config.yaml")
+          content = config.read_text()
+          current = re.search(r'^version: "([^"]+)"$', content, re.MULTILINE)
+          if not current:
+              raise SystemExit("Cannot read the installed add-on repository version")
+          version = os.environ["VERSION"]
+          previous = current[1]
+          if previous == version:
+              raise SystemExit(0)
+          if not AwesomeVersion(version) > AwesomeVersion(previous):
+              raise SystemExit(f"Home Assistant would not offer {version} over {previous}")
+          config.write_text(content[:current.start(1)] + version + content[current.end(1):])
+
+          notes = config.with_name("CHANGELOG.md")
+          history = notes.read_text() if notes.exists() else ""
+          heading = f"## {version}\n"
+          if not history.startswith(heading):
+              commit = os.environ["GITHUB_SHA"]
+              url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/commit/{commit}"
+              notes.write_text(f"{heading}\n[Änderungen auf GitHub]({url})\n\n{history}")
+          PYTHON
+          git add -- "$config" "$changelog"
+          git diff --cached --quiet -- "$config" "$changelog" && exit 0
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git commit -m "Bump version to $VERSION" -- "$config"
+          git commit -m "Bump version to $VERSION" -- "$config" "$changelog"
           git push origin HEAD:main
