@@ -141,6 +141,7 @@ from music_assistant.controllers.streams.item_gain import (
     corrected_gain,
 )
 from music_assistant.controllers.streams.ogg_handler import get_chained_ogg_stream
+from music_assistant.controllers.streams.outro import outro_cut_position, outro_detector
 from music_assistant.controllers.streams.radio import RadioStreams
 from music_assistant.controllers.streams.smart_fades import SmartFadesMixer
 from music_assistant.controllers.streams.smart_fades.dj import transition_preset
@@ -2638,6 +2639,7 @@ class StreamsAudio:
         assert pcm_format.content_type.is_pcm()
         queue_track = None
         last_fadeout_part: bytes = b""
+        early_outro = False
         last_streamdetails: StreamDetails | None = None
         last_queue_track: QueueItem | None = None
         last_play_log_entry: PlayLogEntry | None = None
@@ -2911,6 +2913,7 @@ class StreamsAudio:
                             fade_in_bytes_len=incoming_crossfade_size,
                             manual_skip=manual_target is not None,
                             preset=transition_preset(self.mass),
+                            early_cut=early_outro,
                         )
                         build_seconds = asyncio.get_event_loop().time() - build_started
                         # Limit the mix before conversion back to integer PCM can clip it.
@@ -2958,6 +2961,11 @@ class StreamsAudio:
                 # must see
                 source_buffer: AudioBuffer | None = None
                 holding_back = item_crossfade_mode != CrossfadeMode.DISABLED
+                early_outro = False
+                outro_end: int | None = None
+                detector = outro_detector(
+                    self.mass, queue_track, item_crossfade_mode, pcm_format, track_playback_speed
+                )
 
                 item_stream = await incoming_prefetcher.take(queue_track, int(raw_seek_position))
                 prefetched_size = incoming_prefetcher.collected_at_handover if item_stream else 0
@@ -3038,6 +3046,36 @@ class StreamsAudio:
                                 standard_crossfade_duration,
                             )
 
+                        if detector is not None and not last_fadeout_part:
+                            # The previous mix may have consumed part of this song. Count
+                            # that media offset once, then use actual PCM, including holdback.
+                            position = bytes_written + len(crossfade_buffer)
+                            if outro_end is None:
+                                remaining = (
+                                    (queue_track.streamdetails.duration or 0)
+                                    - (play_log_entry.seek_position or 0)
+                                ) / track_playback_speed - position / pcm_sample_size
+                                outro_end = await outro_cut_position(
+                                    detector,
+                                    chunk,
+                                    position,
+                                    remaining,
+                                    track_playback_speed,
+                                    pcm_format,
+                                    standard_crossfade_duration,
+                                )
+                                if outro_end is not None and not self.crossfade_allowed(
+                                    queue_track, crossfade_mode=item_crossfade_mode, flow_mode=True
+                                ):
+                                    detector = None
+                                    outro_end = None
+                            if outro_end is not None:
+                                early_outro = True
+                                crossfade_buffer_size = min(
+                                    crossfade_buffer_size,
+                                    standard_crossfade_duration * pcm_sample_size,
+                                )
+
                         # accumulate chunks in the crossfade buffer: the outgoing tail
                         # window, or (at a boundary) whatever of the incoming overlap
                         # arrived before the mix starts
@@ -3048,6 +3086,12 @@ class StreamsAudio:
                             if holding_back
                             else 0
                         )
+                        if outro_end is not None:
+                            # A live decoder need not have reached EOF to hold this tail.
+                            if bytes_written + len(crossfade_buffer) >= outro_end:
+                                del crossfade_buffer[outro_end - bytes_written :]
+                                break
+                            hold_target = crossfade_buffer_size
                         if not last_fadeout_part and len(crossfade_buffer) <= hold_target:
                             await asyncio.sleep(0)
                             continue
@@ -3350,7 +3394,7 @@ class StreamsAudio:
                 # streamed length must not be written back as the item's duration
                 source_buffer = source_buffer or queue_track.streamdetails.buffer
                 source_aborted = source_buffer is not None and source_buffer.cancelled
-                if not source_aborted and not interrupted:
+                if not source_aborted and not interrupted and not early_outro:
                     # the held-back crossfade tail still counts as this track's media-time
                     tail_seconds = len(last_fadeout_part) / pcm_sample_size
                     # streamdetails.duration is in media-time; seconds_streamed is stream-time

@@ -953,6 +953,7 @@ the global value.
 | `flow_master_limiter` | global | `False` | Limit continuous streams and their crossfades to 95% of full scale. |
 | `dj_intro_skip_mode` | global | `off` | Skip quiet openings or choose `drum_beat` to seek three regularly spaced percussion hits on incoming tracks in continuous playback. Keep 200 ms before the first hit, or the audible intro if no rhythm is confirmed. |
 | `dj_intro_skip_max_seconds` | global | `20` | Scan 5 to 45 seconds at most, capped at one quarter of the track. |
+| `dj_outro_trim_mode` | global | off | In continuous playback, start a music crossfade after two seconds below -40 or -20 dBFS within the final 25 seconds. Preserve the source duration. |
 | `crossfade_duration` | global | 8 seconds (3-15) | the Streams Controller, for a standard crossfade |
 | `crossfade_on_skip` | global and per queue | off globally, inherited per queue | Select a continuous stream automatically where supported. With crossfade enabled, manual changes use the standard overlap. Player buffering can delay them by several seconds. |
 | `volume_normalization` | global and per queue | on | the Streams Controller |

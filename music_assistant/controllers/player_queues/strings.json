@@ -40,6 +40,15 @@
       "label": "Crossfade on skip",
       "description": "Automatically use Continuous stream (Flow Mode) on supported players. Enable crossfade to blend manual track changes using the standard duration. Player buffering can delay a skip by several seconds. The global setting applies at the next playback start unless the queue has its own setting."
     },
+    "dj_outro_trim_mode": {
+      "label": "Fade early on quiet outros",
+      "description": "In continuous playback, start the next crossfade after two quiet seconds within the final 25 seconds of a music track. Applies to tracks at least 20 seconds long.",
+      "options": {
+        "off": "Off",
+        "silence": "Silence (below -40 dBFS)",
+        "energy_drop": "Quiet fade-out (below -20 dBFS)"
+      }
+    },
     "crossfade_duration": {
       "label": "Crossfade duration (seconds)",
       "description": "Sets the overlap for standard crossfade and DJ presets. Club bass swap blends both bass tracks over the full duration. Quick cut is capped at 1.5 seconds. Smart crossfade chooses its own timing."

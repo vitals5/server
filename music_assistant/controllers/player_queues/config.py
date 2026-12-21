@@ -34,6 +34,7 @@ from music_assistant.constants import (
     CONF_CROSSFADE_ON_SKIP,
     CONF_DJ_INTRO_SKIP_MAX_SECONDS,
     CONF_DJ_INTRO_SKIP_MODE,
+    CONF_DJ_OUTRO_TRIM_MODE,
     CONF_DJ_TRANSITION_PRESET,
     CONF_ENTRY_CROSSFADE_DURATION,
     CONF_FLOW_MASTER_LIMITER,
@@ -448,6 +449,19 @@ def _crossfade_entries(mass: MusicAssistant, *, per_queue: bool) -> list[ConfigE
     ]
     if not per_queue:
         # a numeric range can't carry a "global" option, so the duration is global-only
+        entries.append(
+            ConfigEntry(
+                key=CONF_DJ_OUTRO_TRIM_MODE,
+                type=ConfigEntryType.STRING,
+                default_value="off",
+                options=[
+                    ConfigValueOption("off"),
+                    ConfigValueOption("silence"),
+                    ConfigValueOption("energy_drop"),
+                ],
+                category=CATEGORY_CROSSFADE,
+            )
+        )
         entries.append(CONF_ENTRY_CROSSFADE_DURATION)
         entries.append(
             ConfigEntry(
