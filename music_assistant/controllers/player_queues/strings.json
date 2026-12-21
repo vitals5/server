@@ -36,6 +36,14 @@
       "label": "Enable crossfade by default",
       "description": "Each queue's player controls can still turn it on or off individually. A player whose playback method can not crossfade plays without it."
     },
+    "dj_adaptive_transitions": {
+      "label": "Adaptive DJ transitions",
+      "description": "Choose a bass swap, echo or quick cut using the tempos measured by Smart Fades. When either tempo is missing, use the selected transition preset."
+    },
+    "dj_bpm_sync": {
+      "label": "Match tempo during bass swaps",
+      "description": "Adjust the incoming tempo by up to 6% during the overlap when the two tempos are close."
+    },
     "crossfade_duration": {
       "label": "Crossfade duration (seconds)",
       "description": "Sets the overlap for standard crossfade and DJ presets. Club bass swap blends both bass tracks over the full duration. Quick cut is capped at 1.5 seconds. Smart crossfade chooses its own timing."

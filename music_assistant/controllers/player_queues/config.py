@@ -30,6 +30,8 @@ from music_assistant_models.enums import (
 
 from music_assistant.constants import (
     CONF_CROSSFADE_MODE,
+    CONF_DJ_ADAPTIVE_TRANSITIONS,
+    CONF_DJ_BPM_SYNC,
     CONF_DJ_TRANSITION_PRESET,
     CONF_ENTRY_CROSSFADE_DURATION,
     CONF_VALUE_DISABLED,
@@ -442,6 +444,23 @@ def _crossfade_entries(mass: MusicAssistant, *, per_queue: bool) -> list[ConfigE
     ]
     if not per_queue:
         # a numeric range can't carry a "global" option, so the duration is global-only
+        entries.append(
+            ConfigEntry(
+                key=CONF_DJ_ADAPTIVE_TRANSITIONS,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=False,
+                category=CATEGORY_CROSSFADE,
+            )
+        )
+        entries.append(
+            ConfigEntry(
+                key=CONF_DJ_BPM_SYNC,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=False,
+                depends_on=CONF_DJ_ADAPTIVE_TRANSITIONS,
+                category=CATEGORY_CROSSFADE,
+            )
+        )
         entries.append(CONF_ENTRY_CROSSFADE_DURATION)
         entries.append(
             ConfigEntry(

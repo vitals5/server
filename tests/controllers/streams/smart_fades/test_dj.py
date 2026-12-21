@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import logging
 from collections.abc import AsyncGenerator
+from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
-from music_assistant_models.enums import ContentType
+from music_assistant_models.enums import ContentType, CrossfadeMode
 from music_assistant_models.media_items import AudioFormat
 
+from music_assistant.controllers.streams.audio_analysis import SMART_FADES_ANALYSIS_DOMAIN
 from music_assistant.controllers.streams.smart_fades import fades
-from music_assistant.controllers.streams.smart_fades.dj import build_dj_crossfade_filter
+from music_assistant.controllers.streams.smart_fades.dj import (
+    build_dj_crossfade_filter,
+    select_adaptive_transition,
+)
 from music_assistant.controllers.streams.smart_fades.fades import StandardCrossFade
+from music_assistant.controllers.streams.smart_fades.mixer import SmartFadesMixer
 
 PCM = AudioFormat(content_type=ContentType.PCM_F32LE, sample_rate=44100, bit_depth=32, channels=2)
 PRESETS = ("standard", "club_bass_swap", "quick_cut", "echo_out")
@@ -114,3 +120,106 @@ async def test_bass_swap_follows_full_overlap(seconds: int) -> None:
         assert gain.sum() == pytest.approx(0.3 / np.sqrt(2), rel=0.06)
         assert gain[1] / gain.sum() == pytest.approx(incoming, abs=0.025)
     assert fade.preset == "club_bass_swap"
+
+
+@pytest.mark.parametrize(
+    ("a", "b", "sync", "expected", "ratio"),
+    [
+        (100, 94, True, "club_bass_swap", 1.06),
+        (100, 106, True, "club_bass_swap", 100 / 106),
+        (100, 105, False, "club_bass_swap", 1),
+        (100, 106.1, True, "club_bass_swap", 1),
+        (100, 112, True, "club_bass_swap", 1),
+        (100, 112.1, True, "echo_out", 1),
+        (100, 120, True, "echo_out", 1),
+        (100, 120.1, True, "quick_cut", 1),
+        (128, 64, True, "club_bass_swap", 1),
+        (64, 128, True, "club_bass_swap", 1),
+        (126, 60, True, "club_bass_swap", 1.05),
+        (None, 128, True, "standard", 1),
+        (128, None, True, "standard", 1),
+        (0, 128, True, "standard", 1),
+        (128, float("nan"), True, "standard", 1),
+    ],
+)
+def test_adaptive_transition_matrix(
+    a: float | None, b: float | None, sync: bool, expected: str, ratio: float
+) -> None:
+    """Compare normalized tempos, including exact threshold boundaries."""
+    preset, actual = select_adaptive_transition(a, b, "standard", sync)
+    assert preset == expected
+    assert actual == pytest.approx(ratio)
+
+
+@pytest.mark.parametrize(("ratio", "expected"), [(0.75, "0.9400"), (1.2, "1.0600")])
+def test_sync_clamp(ratio: float, expected: str) -> None:
+    """Direct filter calls cannot bypass either tempo limit."""
+    graph = build_dj_crossfade_filter(2, "club_bass_swap", ratio)
+    assert f"[1:a]atempo={expected}," in graph
+    assert "atrim=duration=2,asplit" in graph
+    assert "atempo" not in build_dj_crossfade_filter(2, "echo_out", ratio)
+
+
+@pytest.mark.parametrize("ratio", [1.05, 0.96])
+async def test_atempo_real_render(ratio: float) -> None:
+    """Render the overlap and check its exact media-time handoff to the body."""
+    a = _tone(0)
+    b = _tone(1) * 2
+    fade = StandardCrossFade(
+        logging.getLogger(__name__), 2, preset="club_bass_swap", tempo_ratio=ratio
+    )
+    fade.build(len(a), len(b), PCM)
+    consumed = round(2 * PCM.sample_rate * ratio) * 8
+    rendered = b"".join([part async for part in fade.apply(a, b, PCM)])
+    assert fade.preset == "club_bass_swap"
+    assert len(rendered) == len(a) + len(b) - consumed
+    assert rendered[len(a) :] == b[consumed:]
+    assert fade.timing_info.fadein_tempo_adjustment == pytest.approx(2 * (ratio - 1))
+    samples = np.frombuffer(rendered[: len(a)], dtype="<f4")
+    assert np.isfinite(samples).all()
+    assert np.std(samples[-4410:]) > 0.05
+
+
+@pytest.mark.parametrize("available", [True, False])
+async def test_adaptive_mixer_uses_existing_rows(available: bool) -> None:
+    """BPM alone is enough. An unavailable row uses the user's chosen preset."""
+    streams = MagicMock()
+    streams.logger = logging.getLogger(__name__)
+    streams.mass.config.get_raw_core_config_value.return_value = True
+    getter = AsyncMock(side_effect=[MagicMock(bpm=126), MagicMock(bpm=120) if available else None])
+    streams.audio_analysis.get_audio_analysis = getter
+    mixer = SmartFadesMixer(streams)
+    fade = await mixer.build(
+        MagicMock(item_id="b", provider="p"),
+        MagicMock(item_id="a", provider="p"),
+        PCM,
+        2,
+        CrossfadeMode.SMART_CROSSFADE,
+        _tone(0),
+        len(_tone(1)),
+        preset="echo_out",
+    )
+    assert isinstance(fade, StandardCrossFade)
+    assert fade.preset == ("club_bass_swap" if available else "echo_out")
+    assert fade.tempo_ratio == (1.05 if available else 1)
+    assert [call.args for call in getter.await_args_list] == [("a", "p"), ("b", "p")]
+    assert all(
+        call.kwargs["priority"] == (SMART_FADES_ANALYSIS_DOMAIN,) for call in getter.await_args_list
+    )
+
+
+@pytest.mark.parametrize("ratio", [0.94, 1.06])
+async def test_tempo_failure_replays_standard_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, ratio: float
+) -> None:
+    """The retry must not stretch, duplicate, or drop the post-overlap audio."""
+    monkeypatch.setattr(fades, "build_dj_crossfade_filter", lambda *_: "unknown_dj_filter")
+    a, b = _tone(0), _tone(1) * 2
+    fade = StandardCrossFade(
+        logging.getLogger(__name__), 2, preset="club_bass_swap", tempo_ratio=ratio
+    )
+    fade.build(len(a), len(b), PCM)
+    result = b"".join([part async for part in fade.apply(a, b, PCM)])
+    assert caplog.text.count("using standard crossfade") == 1
+    assert fade.tempo_ratio == 1
+    assert result[len(a) :] == b[fade.incoming_size :]

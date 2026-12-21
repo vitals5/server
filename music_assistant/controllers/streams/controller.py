@@ -148,7 +148,7 @@ from music_assistant.controllers.streams.queue_stream_requests import (
     REQUEST_QUEUE_ITEM_ID,
     QueueStreamRequests,
 )
-from music_assistant.controllers.streams.smart_fades.dj import transition_preset
+from music_assistant.controllers.streams.smart_fades.dj import adaptive_enabled, transition_preset
 from music_assistant.controllers.streams.smart_fades.helpers import SMART_CROSSFADE_DURATION
 from music_assistant.controllers.streams.source_length import (
     source_length_is_known,
@@ -415,6 +415,13 @@ class StreamsController(CoreController):
         """
         if not queue.crossfade_enabled:
             return CrossfadeMode.DISABLED
+        if adaptive_enabled(self.mass):
+            # Keep Smart Fades enabled for analysis even with a fixed fallback.
+            return (
+                CrossfadeMode.SMART_CROSSFADE
+                if self.smart_fades_available
+                else CrossfadeMode.STANDARD_CROSSFADE
+            )
         if transition_preset(self.mass) != "standard":
             # Use a fixed overlap, independent of beat analysis.
             return CrossfadeMode.STANDARD_CROSSFADE

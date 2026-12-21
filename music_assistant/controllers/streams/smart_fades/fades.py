@@ -17,6 +17,7 @@ from music_assistant.controllers.streams.smart_fades.dj import (
     DJ_PRESETS,
     QUICK_CUT_SECONDS,
     build_dj_crossfade_filter,
+    clamp_tempo,
 )
 from music_assistant.controllers.streams.smart_fades.filters import (
     Filter,
@@ -368,6 +369,7 @@ class StandardCrossFade(SmartFade):
         crossfade_duration: float = 10.0,
         trailing_silence_bytes: int = 0,
         preset: str = "standard",
+        tempo_ratio: float = 1.0,
     ) -> None:
         """
         Initialize StandardCrossFade.
@@ -375,11 +377,16 @@ class StandardCrossFade(SmartFade):
         :param logger: Logger for debug output.
         :param crossfade_duration: Length of the crossfade overlap in seconds.
         :param preset: Optional DJ filter for the overlapping samples.
+        :param tempo_ratio: Incoming tempo multiplier during a bass swap.
         :param trailing_silence_bytes: Trailing silence in the outgoing tail that
             ``apply()`` slices off before crossfading.
         """
         super().__init__(logger)
         self.preset = preset if preset in DJ_PRESETS else "standard"
+        self.tempo_ratio = (
+            round(clamp_tempo(tempo_ratio), 4) if self.preset == "club_bass_swap" else 1.0
+        )
+        self.incoming_size = 0
         self.crossfade_duration = (
             min(crossfade_duration, QUICK_CUT_SECONDS)
             if preset == "quick_cut"
@@ -409,11 +416,17 @@ class StandardCrossFade(SmartFade):
         self.crossfade_size = crossfade_bytes // frame_size * frame_size
         crossfade_samples = self.crossfade_size // frame_size
         effective_cf = self.crossfade_size / pcm_format.pcm_sample_size
+        # A faster tempo needs more source frames, a slower one needs fewer.
+        # The output and the outgoing side always have the original overlap.
+        ratio = self.tempo_ratio if effective_cf >= 0.5 else 1.0
+        self.incoming_size = round(crossfade_samples * ratio) * frame_size
+        incoming_seconds = self.incoming_size / pcm_format.pcm_sample_size
         self.timing_info = CrossfadeTimingInfo(
             pre_crossfade_duration=max(0.0, fade_out_seconds - effective_cf),
             crossfade_duration=effective_cf,
             fadein_trimmed_duration=0.0,
-            post_crossfade_duration=max(0.0, fade_in_seconds - effective_cf),
+            post_crossfade_duration=max(0.0, fade_in_seconds - incoming_seconds),
+            fadein_tempo_adjustment=incoming_seconds - effective_cf,
         )
         # the streaming variant, so a fade-in that is still arriving (realtime
         # source) is blended and delivered as it comes in
@@ -467,11 +480,11 @@ class StandardCrossFade(SmartFade):
             # aclosing so the mixer ffmpeg tears down here, not from a GC finalizer,
             # when the consumer aborts (closing this generator)
             async with aclosing(
-                self._blend(adjusted_fade_out_part, fade_in_part[:crossfade_size], pcm_format)
+                self._blend(adjusted_fade_out_part, fade_in_part[: self.incoming_size], pcm_format)
             ) as blend:
                 async for chunk in blend:
                     yield chunk
-            for pcm_slice in iter_pcm_slices(fade_in_part[crossfade_size:], pcm_format, 1000):
+            for pcm_slice in iter_pcm_slices(fade_in_part[self.incoming_size :], pcm_format, 1000):
                 yield pcm_slice
             return
 
@@ -482,7 +495,7 @@ class StandardCrossFade(SmartFade):
         async def _overlap_stream() -> AsyncGenerator[bytes]:
             taken = 0
             async for chunk in fade_in_part:
-                remaining = crossfade_size - taken
+                remaining = self.incoming_size - taken
                 if len(chunk) >= remaining:
                     taken += remaining
                     overshoot.extend(chunk[remaining:])
@@ -523,6 +536,22 @@ class StandardCrossFade(SmartFade):
                     "DJ preset %s failed, using standard crossfade: %s", self.preset, err
                 )
                 self.preset = "standard"
+                if self.tempo_ratio != 1.0:
+                    # Reuse the consumed source frames. When B was slower, play
+                    # the unmatched prefix of A before the shorter standard fade.
+                    self.tempo_ratio = 1.0
+                    incoming = incoming[-len(outgoing) :]
+                    split = len(outgoing) - len(incoming)
+                    if split:
+                        yield outgoing[:split]
+                        outgoing = outgoing[split:]
+                        self.filters = [
+                            StreamingCrossfadeFilter(
+                                logger=self.logger,
+                                crossfade_samples=len(outgoing)
+                                // (pcm_format.channels * (pcm_format.bit_depth // 8)),
+                            )
+                        ]
             else:
                 for chunk in result:
                     yield chunk
@@ -537,7 +566,11 @@ class StandardCrossFade(SmartFade):
         """Keep the original sample-based filter for standard crossfades."""
         if self.preset == "standard":
             return super()._get_ffmpeg_filters(input_fadein_label, input_fadeout_label)
-        return [build_dj_crossfade_filter(self.timing_info.crossfade_duration, self.preset)]
+        return [
+            build_dj_crossfade_filter(
+                self.timing_info.crossfade_duration, self.preset, self.tempo_ratio
+            )
+        ]
 
 
 class VoiceOverFade(SmartFade):

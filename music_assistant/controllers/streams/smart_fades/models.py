@@ -123,6 +123,8 @@ class CrossfadeTimingInfo:
     crossfade_duration: float = 0.0
     fadein_trimmed_duration: float = 0.0
     post_crossfade_duration: float = 0.0
+    # Extra (or fewer) incoming media seconds consumed by tempo matching.
+    fadein_tempo_adjustment: float = 0.0
 
 
 @dataclass(slots=True)
