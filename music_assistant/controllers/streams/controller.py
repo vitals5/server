@@ -14,7 +14,7 @@ import re
 import sys
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial, wraps
 from ipaddress import ip_address
 from math import ceil, isfinite
@@ -33,6 +33,7 @@ from music_assistant_models.enums import (
     MediaType,
     PlayerFeature,
     ProviderType,
+    StreamType,
     VolumeNormalizationMode,
 )
 from music_assistant_models.errors import (
@@ -44,7 +45,7 @@ from music_assistant_models.errors import (
     RetriesExhausted,
 )
 from music_assistant_models.helpers import get_global_cache_value
-from music_assistant_models.media_items import AudioFormat
+from music_assistant_models.media_items import AudioFormat, Track
 
 from music_assistant.constants import (
     CONF_BACKGROUND_SCAN_CONCURRENCY,
@@ -1421,8 +1422,20 @@ class StreamsController(CoreController):
         provider_instance_id_or_domain: str,
         item_id: str,
         media_type: MediaType = MediaType.TRACK,
+        start: int = 0,
+        duration: int = 30,
     ) -> AsyncGenerator[bytes]:
-        """Create a 30 seconds preview audioclip for the given media item."""
+        """
+        Stream a bounded AAC preview of a media item.
+
+        :param provider_instance_id_or_domain: Provider that holds the item.
+        :param item_id: Provider item identifier.
+        :param media_type: Type of the item to preview.
+        :param start: Offset in whole seconds.
+        :param duration: Length of the authorized window in seconds.
+        """
+        if start < 0 or duration <= 0:
+            raise InvalidDataError("Invalid preview window")
         if not (music_prov := self.mass.get_provider(provider_instance_id_or_domain)):
             raise ProviderUnavailableError
         if music_prov.type != ProviderType.MUSIC:
@@ -1431,7 +1444,7 @@ class StreamsController(CoreController):
         music_prov = cast("MusicProvider", music_prov)
 
         try:
-            await self.mass.music.get_item(
+            item = await self.mass.music.get_item(
                 media_type,
                 item_id,
                 provider_instance_id_or_domain,
@@ -1443,21 +1456,43 @@ class StreamsController(CoreController):
 
         with request_priority(RequestPriority.HIGH):
             streamdetails = await music_prov.get_stream_details(item_id, media_type)
+        if start:
+            if (
+                streamdetails.is_realtime
+                or not streamdetails.allow_seek
+                or streamdetails.stream_type
+                in (StreamType.ICY, StreamType.SHOUTCAST, StreamType.IN_BAND)
+            ):
+                raise InvalidDataError("Preview source does not support seeking")
+            # The decoder only applies a seek to a source of known length. Some
+            # providers instead seek their custom stream themselves.
+            if not streamdetails.duration and isinstance(item, Track) and item.duration:
+                streamdetails = replace(streamdetails, duration=item.duration)
+            length = streamdetails.duration
+            if length and isfinite(length):
+                if start >= length:
+                    raise InvalidDataError("Cue preview start exceeds stream duration")
+            elif not (streamdetails.stream_type == StreamType.CUSTOM and streamdetails.can_seek):
+                raise InvalidDataError("Cannot seek this preview without a known duration")
         pcm_format = AudioFormat(
             content_type=ContentType.from_bit_depth(streamdetails.audio_format.bit_depth),
             sample_rate=streamdetails.audio_format.sample_rate,
             bit_depth=pcm_container_bit_depth(streamdetails.audio_format.bit_depth),
             channels=streamdetails.audio_format.channels,
         )
-        async for chunk in get_ffmpeg_stream(
-            audio_input=self.audio.get_media_stream(
-                streamdetails=streamdetails, pcm_format=pcm_format
-            ),
-            input_format=pcm_format,
-            output_format=AudioFormat(content_type=ContentType.AAC),
-            extra_input_args=["-t", "30"],
-        ):
-            yield chunk
+        source = self.audio.get_media_stream(
+            streamdetails=streamdetails, pcm_format=pcm_format, seek_position=start
+        )
+        async with aclosing(source):
+            encoded = get_ffmpeg_stream(
+                audio_input=source,
+                input_format=pcm_format,
+                output_format=AudioFormat(content_type=ContentType.AAC),
+                extra_input_args=["-t", str(duration)],
+            )
+            async with aclosing(encoded):
+                async for chunk in encoded:
+                    yield chunk
 
     async def get_announcement_stream(
         self, announce_data: AnnounceData, output_format: AudioFormat

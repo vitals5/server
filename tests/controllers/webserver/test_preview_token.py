@@ -1,11 +1,14 @@
 """Tests for the short-lived tokens that address the preview endpoint."""
 
+import asyncio
 from collections.abc import AsyncGenerator
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+from music_assistant_models.errors import InvalidDataError, MediaNotFoundError
 
 from music_assistant.controllers.webserver.controller import (
     MAX_PREVIEW_TOKENS,
@@ -60,8 +63,8 @@ def test_each_mint_is_a_fresh_token(webserver: WebserverController) -> None:
     first = webserver.create_preview_url("spotify--abc", "track123").split("token=")[1]
     second = webserver.create_preview_url("spotify--abc", "track456").split("token=")[1]
     assert first != second
-    assert webserver._resolve_preview_token(first) == ("spotify--abc", "track123")
-    assert webserver._resolve_preview_token(second) == ("spotify--abc", "track456")
+    assert webserver._resolve_preview_token(first) == ("spotify--abc", "track123", 0, 30)
+    assert webserver._resolve_preview_token(second) == ("spotify--abc", "track456", 0, 30)
 
 
 def test_store_is_capped(webserver: WebserverController) -> None:
@@ -81,14 +84,14 @@ def test_sweep_keeps_tokens_that_are_still_valid(
     clock[0] += 2
     webserver.create_preview_url("spotify--abc", "newest")
     assert stale not in webserver._preview_tokens
-    assert webserver._resolve_preview_token(live) == ("spotify--abc", "new")
+    assert webserver._resolve_preview_token(live) == ("spotify--abc", "new", 0, 30)
 
 
 def test_token_resolves_to_the_item_it_was_minted_for(webserver: WebserverController) -> None:
     """A freshly minted token grants exactly the provider and item it was created with."""
     url = webserver.create_preview_url("spotify--abc", "track123")
     token = url.split("token=")[1]
-    assert webserver._resolve_preview_token(token) == ("spotify--abc", "track123")
+    assert webserver._resolve_preview_token(token) == ("spotify--abc", "track123", 0, 30)
 
 
 def test_token_stays_valid_for_repeated_requests(webserver: WebserverController) -> None:
@@ -155,5 +158,107 @@ async def test_serve_preview_stream_serves_the_item_the_token_was_minted_for(
         MagicMock(return_value=response),
     ):
         await webserver.serve_preview_stream(request)
-    get_preview_stream.assert_called_once_with("spotify--abc", "track123")
+    get_preview_stream.assert_called_once_with("spotify--abc", "track123", start=0, duration=30)
     response.write.assert_awaited_once_with(b"audio")
+
+
+async def test_window_is_bound_to_preview_token(
+    webserver: WebserverController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real HTTP request cannot override the authorized window."""
+
+    async def clip() -> AsyncGenerator[bytes]:
+        yield b"first"
+        yield b"last"
+
+    stream = MagicMock(return_value=clip())
+    monkeypatch.setattr(webserver.mass.streams, "get_preview_stream", stream)
+    url = webserver.create_preview_url("source", "id", start=78, duration=12)
+    app = web.Application()
+    app.router.add_get("/preview", webserver.serve_preview_stream)
+    async with (
+        TestClient(TestServer(app)) as client,
+        client.get(url + "&start=0&duration=600") as response,
+    ):
+        assert response.status == 200
+        assert response.content_type == "audio/aac"
+        assert response.headers["X-Preview-Start"] == "78"
+        assert response.headers["X-Preview-Duration"] == "12"
+        assert await response.read() == b"firstlast"
+    stream.assert_called_once_with("source", "id", start=78, duration=12)
+
+
+async def test_expired_preview_http(webserver: WebserverController, clock: list[float]) -> None:
+    """An expired cue cannot be used to open the provider."""
+    request = MagicMock()
+    token = webserver.create_preview_url("source", "id", start=30).split("token=")[1]
+    request.query = {"token": token}
+    clock[0] += PREVIEW_TOKEN_TTL
+    with pytest.raises(web.HTTPNotFound):
+        await webserver.serve_preview_stream(request)
+
+
+@pytest.mark.parametrize(
+    ("error", "status"), [(InvalidDataError, 400), (MediaNotFoundError, 404), (None, 502)]
+)
+async def test_preview_error_before_headers(
+    webserver: WebserverController,
+    monkeypatch: pytest.MonkeyPatch,
+    error: type[Exception] | None,
+    status: int,
+) -> None:
+    """An error on the first generator pull must not turn into a successful empty clip."""
+
+    async def clip() -> AsyncGenerator[bytes]:
+        if error:
+            raise error("private provider details")
+        yield b""
+
+    monkeypatch.setattr(
+        webserver.mass.streams, "get_preview_stream", MagicMock(return_value=clip())
+    )
+    app = web.Application()
+    app.router.add_get("/preview", webserver.serve_preview_stream)
+    async with (
+        TestClient(TestServer(app)) as client,
+        client.get(webserver.create_preview_url("source", "id")) as response,
+    ):
+        assert response.status == status
+        assert "private provider details" not in await response.text()
+
+
+@pytest.mark.parametrize("before_audio", [False, True])
+async def test_preview_disconnect_closes_stalled_source(
+    webserver: WebserverController, monkeypatch: pytest.MonkeyPatch, *, before_audio: bool
+) -> None:
+    """Disconnect a real client while the next source read is blocked indefinitely."""
+    reading = asyncio.Event()
+    closed = asyncio.Event()
+
+    async def clip() -> AsyncGenerator[bytes]:
+        try:
+            if not before_audio:
+                yield b"first"
+            reading.set()
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(
+        webserver.mass.streams, "get_preview_stream", MagicMock(return_value=clip())
+    )
+    app = web.Application()
+    app.router.add_get("/preview", webserver.serve_preview_stream)
+    url = webserver.create_preview_url("source", "id", start=48)
+    async with TestClient(TestServer(app)) as client, asyncio.timeout(5):
+        fetch = asyncio.ensure_future(client.get(url))
+        await reading.wait()
+        if before_audio:
+            fetch.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await fetch
+        else:
+            response = await fetch
+            assert await response.content.readexactly(5) == b"first"
+            response.close()
+        await closed.wait()

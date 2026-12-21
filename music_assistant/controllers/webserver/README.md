@@ -44,6 +44,28 @@ The main orchestrator that manages:
 - Serves API documentation (`/api-docs`)
 - Handles image proxy and audio preview endpoints
 
+#### Track previews
+
+`music/tracks/preview` retains its `library.read` scope and prefers a provider
+sample. Its hosted fallback starts at zero and lasts up to 30 seconds.
+
+`music/tracks/cue_preview` requires `Scope.QUEUES_CONTROL` (`queues.control`).
+Pass `provider_instance_id_or_domain`, `item_id`, and optionally `start` (whole
+seconds from zero, default 0) and `duration` (default 30). The server clamps
+the requested length to 5–45 seconds and then to the audio remaining in the
+track. For example, a cue at 1:18 can return the following result.
+
+```json
+{"url":"/preview?token=…","start":78,"duration":30,"track_duration":210}
+```
+
+Fetch the relative URL on the same server to play the AAC window. The
+60-second token fixes the source, start and length. Query parameters cannot
+move it. An invalid start raises `InvalidDataError`. A source that cannot
+seek refuses an offset with HTTP 400. Unknown or expired tokens return 404.
+Stop playback and abort the preview fetch before requesting
+`player_queues/flow_transition` to release the provider's stream slot.
+
 ### 2. AuthenticationManager ([auth.py](auth.py))
 
 Handles all authentication and user management:

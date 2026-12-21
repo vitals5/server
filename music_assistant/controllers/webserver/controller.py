@@ -253,8 +253,8 @@ class WebserverController(CoreController):
         self._setup_lock = asyncio.Lock()
         self._setup_deadline = time.monotonic() + SETUP_WINDOW_MINUTES * 60
         # Preview tokens keyed on the token in the URL, value is
-        # (provider instance id or domain, item id, monotonic expiry).
-        self._preview_tokens: dict[str, tuple[str, str, float]] = {}
+        # (provider instance id or domain, item id, start, duration, monotonic expiry).
+        self._preview_tokens: dict[str, tuple[str, str, int, int, float]] = {}
 
     @property
     def base_url(self) -> str:
@@ -791,7 +791,9 @@ class WebserverController(CoreController):
             if forwarded.player_id is not None and forwarded.is_own_api_connection(client):
                 client.bind_sendspin_player(forwarded.player_id)
 
-    def create_preview_url(self, provider_instance_id_or_domain: str, item_id: str) -> str:
+    def create_preview_url(
+        self, provider_instance_id_or_domain: str, item_id: str, start: int = 0, duration: int = 30
+    ) -> str:
         """
         Return a short-lived path on this server that serves a preview clip of the given item.
 
@@ -801,22 +803,26 @@ class WebserverController(CoreController):
 
         :param provider_instance_id_or_domain: Music provider that holds the item.
         :param item_id: Id of the item on that provider.
+        :param start: Start of the authorized window in seconds.
+        :param duration: Length of the authorized window in seconds.
         """
         now = time.monotonic()
         # minting is the only regular traffic on this store, so it is where expired
         # tokens are swept as well
-        for expired in [key for key, entry in self._preview_tokens.items() if entry[2] <= now]:
+        for expired in [key for key, entry in self._preview_tokens.items() if entry[-1] <= now]:
             del self._preview_tokens[expired]
         if len(self._preview_tokens) >= MAX_PREVIEW_TOKENS:
             # every token is still within its lifetime, so drop the oldest to make room
             # rather than letting a caller grow this without bound
             del self._preview_tokens[
-                min(self._preview_tokens, key=lambda k: self._preview_tokens[k][2])
+                min(self._preview_tokens, key=lambda k: self._preview_tokens[k][-1])
             ]
         token = secrets.token_urlsafe(16)
         self._preview_tokens[token] = (
             provider_instance_id_or_domain,
             item_id,
+            start,
+            duration,
             now + PREVIEW_TOKEN_TTL,
         )
         return f"/preview?token={token}"
@@ -825,19 +831,33 @@ class WebserverController(CoreController):
         """Serve short preview sample."""
         if not (preview := self._resolve_preview_token(request.query.get("token", ""))):
             raise web.HTTPNotFound(reason="Unknown or expired preview token")
-        provider_instance_id_or_domain, item_id = preview
-        resp = web.StreamResponse(status=200, reason="OK", headers={"Content-Type": "audio/aac"})
-        await resp.prepare(request)
+        provider, item_id, start, duration = preview
         preview_stream = self.mass.streams.get_preview_stream(
-            provider_instance_id_or_domain, item_id
+            provider, item_id, start=start, duration=duration
         )
-        # aclosing guarantees the preview stream (and the ffmpeg process behind it)
-        # is torn down immediately when the client disconnects, instead of lingering
-        # until garbage collection finalizes the abandoned generator.
         async with aclosing(preview_stream):
-            async for chunk in preview_stream:
-                await resp.write(chunk)
-        return resp
+            with _watch_preview_connection(request):
+                # The generator opens and validates the source on its first pull. Do not
+                # commit a successful HTTP response until there is actually AAC to play.
+                try:
+                    first = await anext(preview_stream, None)
+                except MusicAssistantError as err:
+                    return web.Response(status=_error_status(err), text="Preview unavailable")
+                if not first:
+                    raise web.HTTPBadGateway(reason="Preview source returned no audio")
+                resp = web.StreamResponse(
+                    headers={
+                        "Content-Type": "audio/aac",
+                        "X-Preview-Start": str(start),
+                        "X-Preview-Duration": str(duration),
+                        "Cache-Control": "no-store",
+                    }
+                )
+                await resp.prepare(request)
+                await resp.write(first)
+                async for chunk in preview_stream:
+                    await resp.write(chunk)
+                return resp
 
     def _webrtc_session_user(self, session_id: str) -> User | None:
         """Return the authenticated user of the API session carrying a WebRTC gateway session."""
@@ -1734,15 +1754,15 @@ class WebserverController(CoreController):
         """Return whether the first-time setup still accepts the first admin."""
         return time.monotonic() < self._setup_deadline
 
-    def _resolve_preview_token(self, token: str) -> tuple[str, str] | None:
-        """Return the provider and item a preview token grants, or None when it is not valid."""
+    def _resolve_preview_token(self, token: str) -> tuple[str, str, int, int] | None:
+        """Return the authorized source and window, or None for an invalid preview token."""
         if not token or not (entry := self._preview_tokens.get(token)):
             return None
-        provider_instance_id_or_domain, item_id, expires = entry
+        provider_instance_id_or_domain, item_id, start, duration, expires = entry
         if time.monotonic() >= expires:
             del self._preview_tokens[token]
             return None
-        return provider_instance_id_or_domain, item_id
+        return provider_instance_id_or_domain, item_id, start, duration
 
     def _disconnect_websockets(
         self, predicate: Callable[[WebsocketClientHandler], bool], reason: str
@@ -1763,6 +1783,29 @@ class WebserverController(CoreController):
                 user.username if user else "unknown",
             )
             client.cancel()
+
+
+@contextmanager
+def _watch_preview_connection(request: web.Request) -> Iterator[None]:
+    """Cancel a preview even when its client leaves while waiting for the first audio."""
+    task = asyncio.current_task()
+    assert task is not None
+    loop = asyncio.get_running_loop()
+    timer: asyncio.TimerHandle
+
+    def check_connection() -> None:
+        nonlocal timer
+        transport = request.transport
+        if transport is None or transport.is_closing():
+            task.cancel()
+            return
+        timer = loop.call_later(0.1, check_connection)
+
+    timer = loop.call_later(0.1, check_connection)
+    try:
+        yield
+    finally:
+        timer.cancel()
 
 
 def _error_status(error: MusicAssistantError) -> int:

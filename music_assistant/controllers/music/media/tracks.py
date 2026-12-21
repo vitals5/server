@@ -11,6 +11,7 @@ from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from itertools import groupby
+from math import isfinite
 from typing import TYPE_CHECKING, Any, Final, Never, cast
 
 from aiohttp import ClientError
@@ -279,6 +280,11 @@ class TracksController(MediaControllerBase[Track]):
         )
         self.mass.register_api_command(
             f"music/{api_base}/preview", self.get_preview_url, required_scope=Scope.LIBRARY_READ
+        )
+        self.mass.register_api_command(
+            f"music/{api_base}/cue_preview",
+            self._cue_preview_command,
+            required_scope=Scope.QUEUES_CONTROL,
         )
         self.mass.register_api_command(
             f"music/{api_base}/similar_tracks",
@@ -1014,6 +1020,43 @@ class TracksController(MediaControllerBase[Track]):
         # fallback to a preview/sample hosted by our own webserver
         return self.mass.webserver.create_preview_url(provider_instance_id_or_domain, item_id)
 
+    async def get_cue_preview_url(
+        self,
+        provider_instance_id_or_domain: str,
+        item_id: str,
+        start: int = 0,
+        duration: int = 30,
+    ) -> dict[str, Any]:
+        """
+        Return a short-lived URL for a server-hosted window of the actual track.
+
+        :param provider_instance_id_or_domain: Provider that holds the track.
+        :param item_id: Track identifier on that provider.
+        :param start: First second to play.
+        :param duration: Requested seconds, clamped to 5-45 and the remaining track.
+        :raises InvalidDataError: Invalid offset or non-integer window length.
+        """
+        if type(start) is not int or start < 0:
+            raise InvalidDataError("Cue preview start must be a non-negative integer")
+        if type(duration) is not int:
+            raise InvalidDataError("Cue preview duration must be an integer")
+        duration = min(45, max(5, duration))
+        track = await self.get_provider_item(item_id, provider_instance_id_or_domain)
+        # A track with no known duration is listed with a length of zero.
+        length = track.duration
+        if length and isfinite(length):
+            if start >= length:
+                raise InvalidDataError("Cue preview start exceeds track duration")
+            duration = min(duration, max(1, int(length - start)))
+        return {
+            "url": self.mass.webserver.create_preview_url(
+                provider_instance_id_or_domain, item_id, start=start, duration=duration
+            ),
+            "start": start,
+            "duration": duration,
+            "track_duration": length,
+        }
+
     async def get_library_track_albums(
         self,
         item_id: str | int,
@@ -1357,6 +1400,27 @@ class TracksController(MediaControllerBase[Track]):
                 # 100% match, we update the db with the additional provider mapping(s)
                 await self.add_provider_mappings(db_track.item_id, match)
                 cur_provider_domains.add(provider.domain)
+
+    async def _cue_preview_command(
+        self,
+        provider_instance_id_or_domain: str,
+        item_id: str,
+        start: Any = 0,
+        duration: Any = 30,
+    ) -> dict[str, Any]:
+        """
+        Return a server-hosted AAC preview window of the requested track.
+
+        :param provider_instance_id_or_domain: Music provider that holds the track.
+        :param item_id: Track identifier on that provider.
+        :param start: Non-negative integer start offset in seconds.
+        :param duration: Integer seconds, clamped to 5-45 or the remaining track.
+        """
+        # The API parser coerces floats and numeric strings to int. Preserve the
+        # JSON values so a fractional cue (even -0.5) cannot silently become zero.
+        return await self.get_cue_preview_url(
+            provider_instance_id_or_domain, item_id, start, duration
+        )
 
     async def _match_provider_by_isrc(
         self,
