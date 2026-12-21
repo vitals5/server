@@ -91,6 +91,8 @@ class SmartCrossFadePlanner(TransitionPlanner):
         fade_out_analysis: AudioAnalysisData,
         fade_in_analysis: AudioAnalysisData,
         buffer_duration: float,
+        *,
+        manual_skip: bool = False,
     ) -> TransitionPlan:
         """
         Build a smart-crossfade ``TransitionPlan`` from the two tracks' analysis.
@@ -104,7 +106,11 @@ class SmartCrossFadePlanner(TransitionPlanner):
         :param buffer_duration: Length in seconds of the available fade-out holdback.
         """
         ctx = build_transition_context(
-            fade_out_analysis, fade_in_analysis, buffer_duration, self.logger
+            fade_out_analysis,
+            fade_in_analysis,
+            buffer_duration,
+            self.logger,
+            manual_skip=manual_skip,
         )
         factory = CandidateFactory(ctx, self.logger)
         specs = [spec for generator in default_generators() for spec in generator.generate(ctx)]

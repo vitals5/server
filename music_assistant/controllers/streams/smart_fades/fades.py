@@ -32,6 +32,7 @@ from music_assistant.controllers.streams.smart_fades.models import (
 )
 from music_assistant.controllers.streams.smart_fades.planner import SmartCrossFadePlanner
 from music_assistant.controllers.streams.smart_fades.renderer import TransitionRenderer
+from music_assistant.controllers.streams.smart_fades.window import anchor_cue
 from music_assistant.helpers.audio import iter_pcm_slices
 from music_assistant.helpers.ffmpeg import get_ffmpeg_channel_args
 from music_assistant.helpers.process import AsyncProcess
@@ -346,6 +347,9 @@ class SmartCrossFade(SmartFade):
         fade_out_bytes_len: int,
         fade_in_bytes_len: int,
         pcm_format: AudioFormat,
+        *,
+        manual_skip: bool = False,
+        preserve_entry: bool = False,
     ) -> None:
         """Plan the transition, then render its filter chain and ``timing_info``."""
         buffer_duration = min(
@@ -353,8 +357,15 @@ class SmartCrossFade(SmartFade):
             fade_out_bytes_len / pcm_format.pcm_sample_size,
         )
         self.plan = self.planner.plan(
-            self.fade_out_analysis, self.fade_in_analysis, buffer_duration
+            self.fade_out_analysis, self.fade_in_analysis, buffer_duration, manual_skip=manual_skip
         )
+        if preserve_entry:
+            self.plan = anchor_cue(
+                self.plan,
+                self.planner.outgoing.downbeats.tolist(),
+                self.fade_in_analysis.downbeats,
+                fade_in_bytes_len / pcm_format.pcm_sample_size,
+            )
         self.filters, self.timing_info = self.renderer.render(
             self.plan, pcm_format, fade_in_bytes_len
         )

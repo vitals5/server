@@ -45,7 +45,7 @@
     },
     "crossfade_on_skip": {
       "label": "Crossfade on skip",
-      "description": "Automatically use Continuous stream (Flow Mode) on supported players. Enable crossfade to blend manual track changes using the standard duration. Player buffering can delay a skip by several seconds. The global setting applies at the next playback start unless the queue has its own setting."
+      "description": "Automatically use Continuous stream (Flow Mode) on supported players. Smart Crossfade uses the music at the skip position when analysis and at least eight seconds of audio are available. Otherwise the standard fade applies. Player buffering can delay a skip by several seconds. The global setting applies at the next playback start unless the queue has its own setting."
     },
     "dj_outro_trim_mode": {
       "label": "Fade early on quiet outros",

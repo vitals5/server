@@ -1388,7 +1388,7 @@
   "core.player_queues.config_categories.dj_mode": "DJ-Modus",
   "core.player_queues.config_entries.dj_mode_enabled.label": "DJ-Modus aktivieren",
   "core.player_queues.config_entries.dj_mode_enabled.description": "Schaltet die folgenden DJ-Funktionen gemeinsam ein oder aus. Beim Ausschalten bleiben deine Einstellungen gespeichert. Änderungen an Wiedergabemethode und Ausgabe gelten ab dem nächsten Streamstart.",
-  "core.player_queues.config_entries.crossfade_on_skip.description": "Verwendet bei unterstützten Geräten automatisch einen kontinuierlichen Stream (Flow Mode). Aktiviere Crossfade, um auch beim manuellen Titelwechsel mit der Standarddauer zu überblenden. Der Gerätepuffer kann den Wechsel um mehrere Sekunden verzögern. Die globale Einstellung gilt ab dem nächsten Wiedergabestart, sofern die Warteschlange keine eigene Einstellung hat.",
+  "core.player_queues.config_entries.crossfade_on_skip.description": "Verwendet bei unterstützten Geräten automatisch einen kontinuierlichen Stream (Flow Mode). Smart Crossfade nutzt die Musik an der Sprungstelle, wenn Analysedaten und mindestens acht Sekunden Audio vorliegen. Sonst greift der Standard-Crossfade. Der Gerätepuffer kann den Wechsel um mehrere Sekunden verzögern. Die globale Einstellung gilt ab dem nächsten Wiedergabestart, sofern die Warteschlange keine eigene Einstellung hat.",
   "core.player_queues.config_entries.crossfade_on_skip.label": "Crossfade beim Überspringen",
   "core.player_queues.config_entries.dj_adaptive_transitions.label": "Adaptive DJ-Übergänge",
   "core.player_queues.config_entries.dj_adaptive_transitions.description": "Wählt anhand der von Smart Fades ermittelten Tempi Bass-Swap, Echo-Out oder Quick-Cut. Fehlt ein Tempo, gilt das eingestellte Übergangs-Preset.",

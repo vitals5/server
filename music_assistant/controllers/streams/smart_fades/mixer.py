@@ -23,13 +23,17 @@ from music_assistant.controllers.streams.smart_fades.fades import (
     StandardCrossFade,
     VoiceOverFade,
 )
-from music_assistant.controllers.streams.smart_fades.helpers import detect_effective_audio_end
+from music_assistant.controllers.streams.smart_fades.helpers import (
+    MIN_EFFECTIVE_FADE_BUFFER,
+    detect_effective_audio_end,
+)
 from music_assistant.controllers.streams.smart_fades.vocal import (
     PROTECTIVE_VOCAL_CONFIG,
     VocalMask,
     build_vocal_windows,
     parse_vocal_probabilities,
 )
+from music_assistant.controllers.streams.smart_fades.window import analysis_window
 from music_assistant.helpers.audio import align_audio_to_frame_boundary, strip_silence
 from music_assistant.models.audio_analysis import AudioAnalysisData
 
@@ -51,7 +55,7 @@ class SmartFadesMixer:
         self.streams = streams
         self.logger = streams.logger.getChild("smart_fades_mixer")
 
-    async def build(
+    async def build(  # noqa: PLR0913 - independent timing and policy inputs
         self,
         fade_in_streamdetails: StreamDetails,
         fade_out_streamdetails: StreamDetails,
@@ -62,6 +66,8 @@ class SmartFadesMixer:
         fade_in_bytes_len: int,
         *,
         manual_skip: bool = False,
+        manual_end: float | None = None,
+        cue_position: float = 0,
         preset: str = "standard",
         early_cut: bool = False,
     ) -> SmartFade:
@@ -82,6 +88,8 @@ class SmartFadesMixer:
         :param fade_in_bytes_len: Expected length in bytes of the fade-in input.
         :param early_cut: Preserve a tail collected at an early outro boundary.
         :param manual_skip: Blend an arbitrary cut without trimming a natural track ending.
+        :param manual_end: Source end of a manual cut.
+        :param cue_position: First source second of B to preserve.
         :param preset: Fixed transition to use with a standard crossfade.
         """
         if mode == CrossfadeMode.VOICE_OVER:
@@ -104,6 +112,23 @@ class SmartFadesMixer:
             preset, tempo_ratio = await self.adaptive_transition(
                 fade_out_streamdetails, fade_in_streamdetails, preset
             )
+        if manual_skip and not adaptive and preset == "standard":
+            if (
+                mode == CrossfadeMode.SMART_CROSSFADE
+                and manual_end is not None
+                and len(fade_out_data) >= MIN_EFFECTIVE_FADE_BUFFER * pcm_format.pcm_sample_size
+            ):
+                planned = await self._plan_skip(
+                    fade_out_streamdetails,
+                    fade_in_streamdetails,
+                    manual_end,
+                    cue_position,
+                    len(fade_out_data),
+                    fade_in_bytes_len,
+                    pcm_format,
+                )
+                if planned is not None:
+                    return planned
         if manual_skip or early_cut:
             # At an artificial boundary the collected samples are the transition.
             # A quick cut must not play the unused tail before its 1.5 s overlap.
@@ -320,6 +345,57 @@ class SmartFadesMixer:
             )
             return None, fade_out_analysis
         return smart_fade, fade_out_analysis
+
+    async def _plan_skip(
+        self,
+        outgoing: StreamDetails,
+        incoming: StreamDetails,
+        end: float,
+        cue_position: float,
+        tail_bytes: int,
+        head_bytes: int,
+        pcm_format: AudioFormat,
+    ) -> SmartCrossFade | None:
+        """Plan a manual cut from available analysis without waiting for a new scan."""
+        try:
+            a, b = await self._load_analyses(outgoing, incoming)
+            if not a or not b or not a.bpm or not b.bpm or not a.beats or not b.beats:
+                return None
+            return await asyncio.to_thread(
+                self._build_skip, a, b, end, cue_position, tail_bytes, head_bytes, pcm_format
+            )
+        except SmartFadeNotApplicable as err:
+            self.logger.debug("Smart skip unavailable: %s", err)
+        except Exception as err:  # noqa: BLE001 - optional planning must never interrupt the stream
+            self.logger.warning("Cannot plan smart skip, using standard fade: %s", err)
+        return None
+
+    def _build_skip(
+        self,
+        outgoing: AudioAnalysisData,
+        incoming: AudioAnalysisData,
+        end: float,
+        cue_position: float,
+        tail_bytes: int,
+        head_bytes: int,
+        pcm_format: AudioFormat,
+    ) -> SmartCrossFade:
+        """Build the native plan against the actual cut without changing the stored rows."""
+        tail = analysis_window(outgoing, 0, end)
+        start = end - tail_bytes / pcm_format.pcm_sample_size
+        if not tail.beats or tail.beats[-1] < start:
+            raise SmartFadeNotApplicable("No beat grid at the skip position")
+        if cue_position:
+            incoming = analysis_window(incoming, cue_position, incoming.duration or 0)
+            if not incoming.beats or incoming.beats[0] >= head_bytes / pcm_format.pcm_sample_size:
+                raise SmartFadeNotApplicable("No beat grid after the cue")
+        fade = SmartCrossFade(self.logger, tail, incoming)
+        fade.build(
+            tail_bytes, head_bytes, pcm_format, manual_skip=True, preserve_entry=bool(cue_position)
+        )
+        if fade.timing_info.crossfade_duration <= 0:
+            raise SmartFadeNotApplicable("Incoming entry falls outside the available head")
+        return fade
 
     async def _load_analyses(
         self,

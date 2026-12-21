@@ -958,7 +958,7 @@ the global value.
 | `dj_adaptive_transitions` | global | off | Use cached Smart Fades tempos, including half and double time. Choose bass swap up to 12% apart, echo up to 20%, then quick cut. Missing tempo falls back to the selected preset. |
 | `dj_bpm_sync` | global | off | Match the incoming tempo during an adaptive bass swap for differences up to 6%. |
 | `crossfade_duration` | global | 8 seconds (3-15) | the Streams Controller, for a standard crossfade |
-| `crossfade_on_skip` | global and per queue | off globally, inherited per queue | Select a continuous stream automatically where supported. With crossfade enabled, manual changes use the standard overlap. Player buffering can delay them by several seconds. |
+| `crossfade_on_skip` | global and per queue | off globally, inherited per queue | Select a continuous stream automatically where supported. With Smart Crossfade, manual changes use the beat grid, energy and vocal activity at the actual cut. Missing analysis or less than eight seconds of usable audio falls back to the standard overlap. Play by index with an explicit position preserves that cue and bypasses intro scanning. Player buffering can delay them by several seconds. |
 | `volume_normalization` | global and per queue | on | the Streams Controller |
 | `pause_timeout` | global | 30 seconds (30-240) | `controller.py`, the pause watcher |
 
