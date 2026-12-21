@@ -203,7 +203,9 @@ async def test_a_seek_the_player_cannot_make_in_its_file_starts_a_new_playback(
     await ctrl.seek(QUEUE_ID, 150)
 
     protocol.seek.assert_not_awaited()
-    ctrl._play_index.assert_awaited_once_with(QUEUE_ID, 0, 150, fade_in=False)  # type: ignore[attr-defined]
+    ctrl._play_index.assert_awaited_once_with(  # type: ignore[attr-defined]
+        QUEUE_ID, 0, 150, fade_in=False, allow_flow_skip=False
+    )
     assert queue.elapsed_time == 150
 
 
