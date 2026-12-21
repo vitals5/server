@@ -48,7 +48,8 @@ def test_analysis_window_keeps_original_timing() -> None:
 
 
 @pytest.mark.parametrize("seconds", [8, 12])
-async def test_manual_skip_plans_against_current_beats(seconds: int) -> None:
+@pytest.mark.parametrize("cue", [0, 31])
+async def test_manual_skip_plans_against_current_beats(seconds: int, cue: int) -> None:
     """The native planner sees the live tail rather than the silent natural ending."""
     streams = MagicMock()
     streams.logger = logging.getLogger(__name__)
@@ -66,9 +67,18 @@ async def test_manual_skip_plans_against_current_beats(seconds: int) -> None:
         len(pcm),
         manual_skip=True,
         manual_end=75,
+        cue_position=cue,
     )
     assert isinstance(fade, SmartCrossFade)
     assert fade.plan is not None
+    if cue:
+        assert fade.plan.fadein_trim_start is None
+        assert fade.timing_info.fadein_trimmed_duration == 0
+        assert fade.fade_in_analysis.duration == 149
+        assert fade.fade_in_analysis.downbeats
+        assert fade.fade_in_analysis.downbeats[0] == 1.25
+        assert b.downbeats
+        assert b.downbeats[0] == 0.25
     assert fade.fade_out_analysis.duration == 75
     assert fade.fade_out_beats[0] == 0
     assert fade.fade_out_beats[-1] <= seconds

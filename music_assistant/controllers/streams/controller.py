@@ -17,7 +17,7 @@ from contextlib import aclosing, suppress
 from dataclasses import dataclass
 from functools import partial, wraps
 from ipaddress import ip_address
-from math import ceil
+from math import ceil, isfinite
 from typing import TYPE_CHECKING, Any, cast
 
 from aiofiles.os import wrap
@@ -68,6 +68,7 @@ from music_assistant.constants import (
     DLNA_CONTENT_FEATURES_FILE,
     DLNA_CONTENT_FEATURES_REALTIME,
     ICY_HEADERS,
+    MIN_CROSSFADE_DURATION,
     VERBOSE_LOG_LEVEL,
     WILDCARD_BIND_IPS,
 )
@@ -485,7 +486,9 @@ class StreamsController(CoreController):
         """
         return queue_id in self._boundary_mix_owners
 
-    async def trigger_flow_skip(self, queue_id: str, next_item: QueueItem) -> bool:
+    async def trigger_flow_skip(
+        self, queue_id: str, next_item: QueueItem, *, seek_position: int = 0
+    ) -> bool:
         """Request a manual transition from the producer of this queue's live log."""
         data = self.mass.player_queues.queue_data_or_none(queue_id)
         if data is None or not isinstance(log := data.flow_mode_stream_log, FlowLog):
@@ -516,7 +519,21 @@ class StreamsController(CoreController):
                 or details.stream_error
             ):
                 return False
-        log.request(next_item, duration)
+            if seek_position and (
+                details.is_realtime
+                or seek_position < 0
+                or (
+                    item is next_item
+                    and (
+                        not details.allow_seek
+                        or not details.duration
+                        or not isfinite(details.duration)
+                        or seek_position >= details.duration - MIN_CROSSFADE_DURATION
+                    )
+                )
+            ):
+                return False
+        log.request(next_item, duration, seek_position)
         return True
 
     def flow_stream_blends_items(self, queue: PlayerQueue, start_queue_item: QueueItem) -> bool:

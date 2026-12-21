@@ -2725,7 +2725,7 @@ class StreamsAudio:
                 if _consumer_left():
                     return
                 # get (next) queue item to stream
-                manual_target = flow_log.take_target()
+                manual_target, cue_position = flow_log.take_target()
                 if manual_target is not None:
                     queue_track = manual_target
                 elif queue_track is None:
@@ -2760,13 +2760,25 @@ class StreamsAudio:
                 if manual_target is not None:
                     # An arbitrary jump may have no prepared successor. The outgoing reader
                     # has closed and given up its provider slot before opening this source.
-                    queue_track.streamdetails.seek_position = 0
+                    queue_track.streamdetails.seek_position = cue_position
                     self.mark_new_playback(queue_track)
                     try:
-                        await self.get_audio_buffer(queue_track, reason="manual_skip")
+                        prepared = await self.get_audio_buffer(
+                            queue_track, seek_position_ms=cue_position * 1000, reason="manual_skip"
+                        )
                     except MusicAssistantError as err:
                         self.logger.warning("Cannot prepare skip to %s: %s", queue_track.name, err)
-                        break
+                        prepared = None
+                    if prepared is None:
+                        if flow_log.skip_event.is_set():
+                            continue
+                        if cue_position and not _consumer_left():
+                            self.mass.create_task(
+                                self.mass.player_queues.restart_failed_cue(
+                                    queue_track, cue_position, flow_log
+                                )
+                            )
+                        return
                 # re-read the effective crossfade settings so a change applies at the
                 # next track transition instead of the next stream session; a realtime
                 # source still gets its fade decided from what its boundary can
@@ -2909,6 +2921,7 @@ class StreamsAudio:
                             fade_in_bytes_len=incoming_crossfade_size,
                             manual_skip=manual_target is not None,
                             manual_end=manual_end if track_playback_speed == 1 else None,
+                            cue_position=cue_position,
                         )
                         build_seconds = asyncio.get_event_loop().time() - build_started
                         timing_info = crossfade_smart_fade.timing_info
@@ -2925,10 +2938,11 @@ class StreamsAudio:
                                     fade_in_share_seconds(timing_info), pcm_format
                                 ),
                             )
-                        queue_track.streamdetails.seek_position = (
-                            raw_seek_position
-                            + fade_in_share_seconds(timing_info) * track_playback_speed
-                        )
+                        if not cue_position:
+                            queue_track.streamdetails.seek_position = (
+                                raw_seek_position
+                                + fade_in_share_seconds(timing_info) * track_playback_speed
+                            )
                 # no fade is credited to this track until one is really rendered below
                 self._report_crossfade_mode(
                     queue.queue_id,
@@ -2961,6 +2975,7 @@ class StreamsAudio:
                         queue_track,
                         pcm_format=pcm_format,
                         seek_position=int(raw_seek_position),
+                        exact_seek=bool(cue_position),
                         playback_speed=track_playback_speed,
                         raise_on_error=False,
                         session_id=flow_session_id,
@@ -3073,7 +3088,15 @@ class StreamsAudio:
                             # for the whole (source-paced) duration of the blend. The
                             # pre-counted tail makes way for that live credit.
                             fadeout_timing = crossfade_smart_fade.timing_info
-                            fadeout_share = fade_out_share_size(fadeout_timing, pcm_format)
+                            # A cue owns the overlap from its first sample. Crediting it
+                            # to A as well would shift the cue clock by the entire fade.
+                            fadeout_share = (
+                                frame_aligned_pcm_size(
+                                    fadeout_timing.pre_crossfade_duration, pcm_format
+                                )
+                                if cue_position
+                                else fade_out_share_size(fadeout_timing, pcm_format)
+                            )
                             assert last_play_log_entry.seconds_streamed is not None
                             last_play_log_entry.seconds_streamed -= (
                                 len(last_fadeout_part) / pcm_sample_size
@@ -3136,6 +3159,7 @@ class StreamsAudio:
                                     queue_track,
                                     pcm_format=pcm_format,
                                     seek_position=int(raw_seek_position),
+                                    exact_seek=bool(cue_position),
                                     playback_speed=track_playback_speed,
                                     raise_on_error=False,
                                     session_id=flow_session_id,
@@ -3254,6 +3278,13 @@ class StreamsAudio:
 
                 #### HANDLE END OF TRACK
                 if not first_chunk_received:
+                    if cue_position and not interrupted and not _consumer_left():
+                        self.mass.create_task(
+                            self.mass.player_queues.restart_failed_cue(
+                                queue_track, cue_position, flow_log
+                            )
+                        )
+                        return
                     self.logger.warning(
                         "Track %s (%s) on queue %s produced no audio data - skipping",
                         queue_track.name,

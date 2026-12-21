@@ -16,6 +16,7 @@ from music_assistant_models.queue_item import QueueItem
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData, SleepTimerTarget
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
+from music_assistant.controllers.streams.flow_skip import FlowLog
 from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
 from tests.common import bare_queue_controller
 
@@ -130,7 +131,7 @@ async def test_seek_publishes_target_before_restarting_stream() -> None:
 
     await ctrl.seek(QUEUE_ID, 30)
 
-    play_index.assert_awaited_once_with(QUEUE_ID, 0, 30, fade_in=False)
+    play_index.assert_awaited_once_with(QUEUE_ID, 0, 30, fade_in=False, allow_flow_skip=False)
     # the play action's own bookkeeping updates around the seek carry whatever the queue
     # holds at that moment; the seek target itself must go out before the stream restarts
     assert events.index(("signal", 30)) < events.index(("restart", 30))
@@ -232,7 +233,7 @@ async def test_play_index_stops_and_reports_a_full_radio_station() -> None:
     ctrl.stop.assert_awaited_once_with(QUEUE_ID)
 
 
-@pytest.mark.parametrize("command", ["index", "play", "replace", "next", "previous"])
+@pytest.mark.parametrize("command", ["index", "cue", "play", "replace", "next", "previous"])
 async def test_manual_track_change_keeps_the_flow(command: str) -> None:
     """All routes to a manual start keep the active decoder until its tail is collected."""
     ctrl, queue, _signals = _controller_with_stale_queue()
@@ -265,19 +266,24 @@ async def test_manual_track_change_keeps_the_flow(command: str) -> None:
             call for call in mass.call_later.call_args_list if call.args[1] == ctrl._move_to_index
         )
         await step.args[1](*step.args[2:])
+    elif command == "cue":
+        await ctrl.play_index(QUEUE_ID, target.queue_item_id, seek_position=30)
     elif command == "index":
         await ctrl.play_index(QUEUE_ID, target.queue_item_id)
     else:
         data.items.pop()
         queue.items = 1
         await ctrl._enqueue_with_option(QUEUE_ID, [target], QueueOption(command))
-    mass.streams.trigger_flow_skip.assert_awaited_once_with(QUEUE_ID, target)
+    position = 30 if command == "cue" else 0
+    mass.streams.trigger_flow_skip.assert_awaited_once_with(
+        QUEUE_ID, target, seek_position=position
+    )
     mass.players.play_media.assert_not_awaited()
     mass.streams.release_queue_streams.assert_not_called()
     assert data.session_id == "live"
     assert queue.current_item is target
     assert queue.current_index == (0 if command in ("replace", "previous") else 1)
-    assert queue.elapsed_time == 0
+    assert queue.elapsed_time == position
 
 
 @pytest.mark.parametrize("reason", ["disabled", "per_item", "paused", "zero", "no_stream", "off"])
@@ -296,6 +302,28 @@ async def test_manual_skip_falls_back_to_player_restart(reason: str) -> None:
     mass.streams.trigger_flow_skip = AsyncMock(return_value=False)
     target = ctrl._queue_data[QUEUE_ID].items[1]
     target.media_item = Track(item_id="test", provider="test", name="test", provider_mappings=set())
-    await ctrl.play_index(QUEUE_ID, 1)
+    await ctrl.play_index(QUEUE_ID, 1, seek_position=30)
+    assert queue.elapsed_time == 30
     assert mass.streams.trigger_flow_skip.await_count == int(reason == "no_stream")
     mass.players.play_media.assert_awaited_once()
+
+
+@pytest.mark.parametrize("stale", [False, True])
+async def test_failed_cue_restarts_once_at_position(stale: bool) -> None:
+    """A failed source retries the requested position unless a new session owns playback."""
+    ctrl, queue, _signals = _controller_with_stale_queue()
+    data = ctrl._queue_data[QUEUE_ID]
+    log = FlowLog("live")
+    data.flow_mode_stream_log = log
+    data.session_id = "new" if stale else "live"
+    queue.state = PlaybackState.PLAYING
+    queue.current_index = 1
+    queue.current_item = data.items[1]
+    mass = cast("MagicMock", ctrl.mass)
+    await ctrl.restart_failed_cue(data.items[1], 30, log)
+    mass.streams.trigger_flow_skip.assert_not_called()
+    if stale:
+        mass.players.play_media.assert_not_awaited()
+    else:
+        mass.players.play_media.assert_awaited_once()
+        assert queue.elapsed_time == 30

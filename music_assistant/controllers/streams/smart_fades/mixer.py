@@ -62,6 +62,7 @@ class SmartFadesMixer:
         *,
         manual_skip: bool = False,
         manual_end: float | None = None,
+        cue_position: int = 0,
     ) -> SmartFade:
         """
         Pick the SmartFade implementation, prime its filters, and return it.
@@ -79,6 +80,7 @@ class SmartFadesMixer:
         :param fade_out_data: PCM buffer of the outgoing track's tail.
         :param fade_in_bytes_len: Expected length in bytes of the fade-in input.
         :param manual_skip: Blend an arbitrary cut without trimming a natural track ending.
+        :param cue_position: First source second of B, protected from automatic trimming.
         :param manual_end: End of the held outgoing PCM in source seconds at normal speed.
         """
         if manual_skip:
@@ -91,6 +93,7 @@ class SmartFadesMixer:
                     fade_out_streamdetails,
                     fade_in_streamdetails,
                     manual_end,
+                    cue_position,
                     len(fade_out_data),
                     fade_in_bytes_len,
                     pcm_format,
@@ -299,6 +302,7 @@ class SmartFadesMixer:
         outgoing: StreamDetails,
         incoming: StreamDetails,
         end: float,
+        cue_position: int,
         tail_bytes: int,
         head_bytes: int,
         pcm_format: AudioFormat,
@@ -309,7 +313,7 @@ class SmartFadesMixer:
             if not a or not b or not a.bpm or not b.bpm or not a.beats or not b.beats:
                 return None
             return await asyncio.to_thread(
-                self._build_skip, a, b, end, tail_bytes, head_bytes, pcm_format
+                self._build_skip, a, b, end, cue_position, tail_bytes, head_bytes, pcm_format
             )
         except SmartFadeNotApplicable as err:
             self.logger.debug("Smart skip unavailable: %s", err)
@@ -322,6 +326,7 @@ class SmartFadesMixer:
         outgoing: AudioAnalysisData,
         incoming: AudioAnalysisData,
         end: float,
+        cue_position: int,
         tail_bytes: int,
         head_bytes: int,
         pcm_format: AudioFormat,
@@ -331,8 +336,14 @@ class SmartFadesMixer:
         start = end - tail_bytes / pcm_format.pcm_sample_size
         if not tail.beats or tail.beats[-1] < start:
             raise SmartFadeNotApplicable("No beat grid at the skip position")
+        if cue_position:
+            incoming = analysis_window(incoming, cue_position, incoming.duration or 0)
+            if not incoming.beats or incoming.beats[0] >= head_bytes / pcm_format.pcm_sample_size:
+                raise SmartFadeNotApplicable("No beat grid after the cue")
         fade = SmartCrossFade(self.logger, tail, incoming)
-        fade.build(tail_bytes, head_bytes, pcm_format, manual_skip=True)
+        fade.build(
+            tail_bytes, head_bytes, pcm_format, manual_skip=True, preserve_entry=bool(cue_position)
+        )
         if fade.timing_info.crossfade_duration <= 0:
             raise SmartFadeNotApplicable("Incoming entry falls outside the available head")
         return fade

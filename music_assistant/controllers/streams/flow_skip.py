@@ -25,28 +25,31 @@ class FlowLog(list[PlayLogEntry]):
         self.current: QueueItem | None = None
         self.skip_event = asyncio.Event()
         self.target: QueueItem | None = None
+        self.target_seek_position = 0
         self.skip_duration = 0
         self.mixing_skip = False
         self._stream: AsyncGenerator[bytes] | None = None
         self._reader: asyncio.Task[object] | None = None
         self._closed = asyncio.Event()
 
-    def request(self, target: QueueItem, duration: int) -> None:
+    def request(self, target: QueueItem, duration: int, seek_position: int = 0) -> None:
         """Replace an unconsumed request without starting a second producer."""
         self.skip_duration = duration
-        self.target = target
+        self.target, self.target_seek_position = target, seek_position
         self.skip_event.set()
 
-    def take_target(self) -> QueueItem | None:
+    def take_target(self) -> tuple[QueueItem | None, int]:
         """Commit to the incoming track. Further requests apply to its own tail."""
-        target, self.target = self.target, None
-        self.skip_event.clear()
+        target, position = self.target, self.target_seek_position
+        self._clear_request()
         self.mixing_skip = target is not None
-        return target
+        return target, position
 
     async def abort_skip(self) -> bool:
         """Close a suspended transition or interrupt the read currently feeding it."""
-        if not (self.skip_event.is_set() or self.mixing_skip) or self._stream is None:
+        pending = self.skip_event.is_set() or self.mixing_skip
+        self._clear_request()
+        if not pending or self._stream is None:
             return False
         if self._reader is None:
             await self._stream.aclose()
@@ -71,8 +74,14 @@ class FlowLog(list[PlayLogEntry]):
                     yield chunk
         finally:
             self._stream = None
-            self.skip_event.clear()
-            self.mixing_skip = False
-            self.current = self.target = None
+            self._clear_request()
+            self.current = None
             self.running = False
             self._closed.set()
+
+    def _clear_request(self) -> None:
+        """Discard the whole pending request, including its source offset."""
+        self.target = None
+        self.target_seek_position = 0
+        self.skip_event.clear()
+        self.mixing_skip = False

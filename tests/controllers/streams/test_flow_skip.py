@@ -139,7 +139,8 @@ async def test_abort_manual_transition(blocked: bool) -> None:
     await stream.aclose()
 
 
-async def test_failed_skip_target_ends_flow(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("cue", [0, 30])
+async def test_failed_skip_target_ends_flow(monkeypatch: pytest.MonkeyPatch, cue: int) -> None:
     """A selected source which fails to open ends the stream without retrying forever."""
     first = flow_queue_item("a", "A")
     first.streamdetails.buffer.eof = False
@@ -157,9 +158,13 @@ async def test_failed_skip_target_ends_flow(monkeypatch: pytest.MonkeyPatch) -> 
     stream = audio.get_queue_flow_stream(cast("Any", queue), cast("Any", first), TEST_PCM_FORMAT)
     await anext(stream)
     log = mass.player_queues.queue_data.return_value.flow_mode_stream_log
-    log.request(target, 5)
+    log.request(target, 5, cue)
     async for _ in stream:
         pass
+    if cue:
+        mass.player_queues.restart_failed_cue.assert_called_once_with(target, cue, log)
+    else:
+        mass.player_queues.restart_failed_cue.assert_not_called()
     prepare.assert_awaited_once()
     assert not log.running
 
@@ -196,3 +201,89 @@ async def test_manual_tail_reaches_the_real_mixer_in_full(monkeypatch: pytest.Mo
     assert abs(samples[12000]) < 500
     assert samples[23996] < -10000
     assert log[1].seek_position == 1.5
+
+
+async def test_manual_skip_with_cue_point_keeps_flow(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only the final request opens, with the overlap clock starting on its first frame."""
+    first = flow_queue_item("a", "A")
+    first.streamdetails.buffer.eof = False
+    first.streamdetails.buffer.has_readers = False
+    target = flow_queue_item("b", "B", 40)
+    target.streamdetails.allow_seek = True
+    with monkeypatch.context() as rig:
+        audio, queue, mass = two_track_flow_audio(rig, next_item=None, load_next=QueueEmpty)
+    monkeypatch.setattr(audio, "mark_new_playback", lambda _: None)
+    prepare = AsyncMock(return_value=target.streamdetails.buffer)
+    monkeypatch.setattr(audio, "get_audio_buffer", prepare)
+    mass.streams.mass = mass
+    mass.streams.audio = audio
+    data = mass.player_queues.queue_data.return_value
+    data.queue = queue
+    mass.player_queues.queue_data_or_none.return_value = data
+
+    async def items(item: SimpleNamespace, **kwargs: Any) -> AsyncGenerator[bytes]:
+        if item is first:
+            yield b"0" * SAMPLE_SIZE
+            yield array("h", [12000, 12000, -12000, -12000] * 6000).tobytes()
+        else:
+            assert item is target
+            assert kwargs["seek_position"] == 30
+            assert kwargs["exact_seek"]
+            yield array("h", [-12000, -12000, 12000, 12000] * 40000).tobytes()
+
+    monkeypatch.setattr(audio, "get_queue_item_stream", items)
+    stream = audio.get_queue_flow_stream(cast("Any", queue), cast("Any", first), TEST_PCM_FORMAT)
+    await anext(stream)
+    log = data.flow_mode_stream_log
+    previous = flow_queue_item("c", "C")
+    previous.streamdetails.allow_seek = True
+    for item, cue in ((previous, 13), (target, 7), (target, 30)):
+        assert await StreamsController.trigger_flow_skip(
+            mass.streams, queue.queue_id, cast("Any", item), seek_position=cue
+        )
+    samples = array("h")
+    async for chunk in stream:
+        samples.frombytes(chunk)
+    prepare.assert_awaited_once_with(target, seek_position_ms=30000, reason="manual_skip")
+    assert len(samples) == 160000
+    assert samples[0] > 10000
+    assert abs(samples[12000]) < 500
+    assert samples[23996] < -10000
+    assert log[0].seconds_streamed == 1
+    assert log[1].seek_position == target.streamdetails.seek_position == 30
+    assert log[1].seconds_streamed == 10
+    assert target.streamdetails.duration == 40
+    assert log.target_seek_position == 0
+    assert not log.skip_event.is_set()
+
+
+@pytest.mark.parametrize(
+    "reason", ["end", "short", "boundary", "unknown", "live", "radio", "denied"]
+)
+async def test_cue_point_past_duration_falls_back(
+    monkeypatch: pytest.MonkeyPatch, reason: str
+) -> None:
+    """Invalid or unsupported seeks leave the active decoder and any pending cue alone."""
+    audio, queue, mass = two_track_flow_audio(monkeypatch, next_item=None, load_next=QueueEmpty)
+    data = mass.player_queues.queue_data.return_value
+    data.queue = queue
+    data.flow_mode_stream_log = log = FlowLog(data.session_id)
+    log.current = cast("Any", flow_queue_item("a", "A"))
+    mass.player_queues.queue_data_or_none.return_value = data
+    mass.streams.mass = mass
+    mass.streams.audio = audio
+    target = flow_queue_item("b", "B", 40)
+    target.streamdetails.allow_seek = reason != "denied"
+    target.streamdetails.is_realtime = reason == "live"
+    if reason == "unknown":
+        target.streamdetails.duration = None
+    if reason == "radio":
+        target.media_type = MediaType.RADIO
+    position = {"end": 40, "short": 38, "boundary": 37}.get(reason, 10)
+    log.request(cast("Any", target), 5, 5)
+    assert not await StreamsController.trigger_flow_skip(
+        mass.streams, queue.queue_id, cast("Any", target), seek_position=position
+    )
+    assert log.target_seek_position == 5
+    await log.abort_skip()
+    assert log.take_target() == (None, 0)

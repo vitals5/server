@@ -24,7 +24,12 @@ player restart.
 
 - Next and previous keep the existing debounce and previous-track rules.
   They converge with play by index and play or replace media at the queue's
-  start path. Explicit seeks and fade-in starts retain their existing handling.
+  start path. Transport seeks and fade-in starts retain their existing handling.
+  An explicit play-by-index cue targets a source second in the incoming
+  track. A cue requires a seekable track with over three seconds remaining.
+  The play log credits the overlap to the incoming track from its first
+  frame. Smart Crossfade rebases its grid on the cue and adjusts overlap
+  on the outgoing side to keep the cue intact.
   The queue checks the player's state and the opt-in before opening a new
   playback session. A refused request falls through to the regular start.
 - Each producer owns a flow log, session ID, event and pending target. Only
@@ -41,7 +46,8 @@ player restart.
   A skip never writes the shortened playback length back as the full song
   duration. A replacement keeps the outgoing reader alive across the list
   swap. Pause during a transition uses the existing stop-and-resume path.
-  A failed target preparation logs the error and ends the flow.
+  If a cue fails to open, the active queue retries once through a regular
+  player start at the requested position.
 
 ## Verification
 

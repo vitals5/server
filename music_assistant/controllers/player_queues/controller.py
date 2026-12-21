@@ -1537,7 +1537,9 @@ class PlayerQueuesController(
         if (protocol := self._get_file_seek_protocol(queue_player, queue, position)) is not None:
             await self._seek_in_file(queue, protocol, position)
             return
-        await self._play_index(queue_id, queue.current_index, position, fade_in=False)
+        await self._play_index(
+            queue_id, queue.current_index, position, fade_in=False, allow_flow_skip=False
+        )
 
     @api_command(
         "player_queues/resume",
@@ -2642,6 +2644,21 @@ class PlayerQueuesController(
             return None
         return protocol
 
+    async def restart_failed_cue(self, item: QueueItem, position: int, log: FlowLog) -> None:
+        """Retry once through the player, unless a newer command owns the queue."""
+        data = self.queue_data_or_none(item.queue_id)
+        if (
+            data is not None
+            and data.session_id == log.session_id
+            and data.flow_mode_stream_log is log
+            and data.queue.current_item is item
+            and data.queue.state == PlaybackState.PLAYING
+            and not log.skip_event.is_set()
+        ):
+            await self._play_index(
+                item.queue_id, item.queue_item_id, position, fade_in=False, allow_flow_skip=False
+            )
+
     def crossfade_available(self, queue_id: str) -> bool:
         """Return whether the effective playback method allows enabling crossfade."""
         return self._refused_playback_protocol(queue_id, _can_crossfade) is None
@@ -3607,7 +3624,7 @@ class PlayerQueuesController(
             and not player.extra_data.get(ATTR_ANNOUNCEMENT_IN_PROGRESS)
         )
 
-    async def _try_flow_skip(self, data: PlayerQueueData, index: int) -> bool:
+    async def _try_flow_skip(self, data: PlayerQueueData, index: int, seek_position: int) -> bool:
         """Select a playable target without rotating the session or resetting the flow clock."""
         queue = data.queue
         queue_id = queue.queue_id
@@ -3625,10 +3642,12 @@ class PlayerQueuesController(
             except MusicAssistantError as err:
                 self.logger.warning("Cannot resolve skip to %s: %s", item.name, err)
                 return False
-        if not await self.mass.streams.trigger_flow_skip(queue_id, item):
+        if not await self.mass.streams.trigger_flow_skip(
+            queue_id, item, seek_position=seek_position
+        ):
             return False
         self.mass.cancel_task(f"prepare_next_audio_buffer_{queue_id}")
-        self._make_start_item_current(queue_id, data, index, item, 0)
+        self._make_start_item_current(queue_id, data, index, item, seek_position)
         queue.next_item = self.get_next_item(queue_id, index)
         self.signal_update(queue_id)
         return True
@@ -3639,6 +3658,8 @@ class PlayerQueuesController(
         index: int | str,
         seek_position: int | None,
         fade_in: bool,
+        *,
+        allow_flow_skip: bool = True,
     ) -> None:
         """
         Start playback of the queue at an item, or at the first playable item after it.
@@ -3648,6 +3669,7 @@ class PlayerQueuesController(
         :param seek_position: The position in seconds to start the item at; None starts it at
             its resume point, if it has one.
         :param fade_in: Whether to fade in the item that was asked for.
+        :param allow_flow_skip: False for transport seeks and retries of a failed cue.
         """
         # cancel any pending play_index calls for this queue to prevent conflicts
         self._drop_pending_step(queue_id)
@@ -3671,9 +3693,9 @@ class PlayerQueuesController(
                 index = temp_index
             # At this point index is guaranteed to be int
             if (
-                seek_position is None
+                allow_flow_skip
                 and not fade_in
-                and await self._try_flow_skip(queue_data, index)
+                and await self._try_flow_skip(queue_data, index, seek_position or 0)
             ):
                 return
             self._reset_load_state(queue_id, queue_data, index, seek_position)

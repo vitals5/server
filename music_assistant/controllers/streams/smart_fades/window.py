@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from music_assistant.controllers.streams.smart_fades.models import SmartFadeNotApplicable
 
 if TYPE_CHECKING:
+    from music_assistant.controllers.streams.smart_fades.models import TransitionPlan
     from music_assistant.models.audio_analysis import AudioAnalysisData
 
 
@@ -46,3 +47,24 @@ def analysis_window(analysis: AudioAnalysisData, start: float, end: float) -> Au
         band_rms_mid=envelope(analysis.band_rms_mid),
         band_rms_high=envelope(analysis.band_rms_high),
     )
+
+
+def anchor_cue(
+    plan: TransitionPlan,
+    outgoing: list[float],
+    incoming: list[float] | None,
+    head_seconds: float,
+) -> TransitionPlan:
+    """Align the first downbeat after the cue by moving the overlap on A, never cutting B."""
+    tempo = plan.tempo_plan
+    end = plan.fade_out_window - tempo.savings_until(plan.fade_out_window)
+    limit = min(head_seconds, end)
+    duration = min(plan.crossfade_duration, limit)
+    if incoming and incoming[0] < limit and duration >= 0.5:
+        candidates = [end - (beat - tempo.savings_until(beat)) + incoming[0] for beat in outgoing]
+        duration = min(
+            (value for value in candidates if max(0.5, incoming[0]) <= value <= limit),
+            key=lambda value: abs(value - duration),
+            default=duration,
+        )
+    return replace(plan, fadein_trim_start=None, crossfade_duration=duration)
