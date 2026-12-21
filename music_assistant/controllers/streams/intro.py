@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import importlib
 import math
+import time
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from music_assistant_models.enums import ContentType, MediaType
@@ -17,14 +18,18 @@ from music_assistant.constants import (
     CONF_DJ_INTRO_SKIP_MODE,
     CONF_PLAYER_QUEUES,
 )
+from music_assistant.controllers.streams.drum_beat import DrumBeatDetector
 
 if TYPE_CHECKING:
+    import numpy as np
     from music_assistant_models.media_items import AudioFormat
     from music_assistant_models.queue_item import QueueItem
+    from numpy.typing import NDArray
 
     from music_assistant.mass import MusicAssistant
 
-_THRESHOLDS = {"silence": -40, "quiet_intro": -22, "aggressive": -16}
+# Drum mode looks for rhythmic attacks instead of a sustained level.
+_THRESHOLDS = {"silence": -40, "quiet_intro": -22, "aggressive": -16, "drum_beat": None}
 _DTYPE = {
     ContentType.PCM_S16LE: "<i2",
     ContentType.PCM_S32LE: "<i4",
@@ -33,8 +38,8 @@ _DTYPE = {
 _TIMEOUT = 2.5
 
 
-def _dbfs(window: bytes, encoding: ContentType) -> float:
-    """Compute full-scale RMS across all interleaved samples of one window."""
+def _samples(window: bytes, encoding: ContentType) -> NDArray[np.float64]:
+    """Normalize interleaved PCM to floating point once for both detectors."""
     import numpy as np  # noqa: PLC0415 - loaded off the event loop by trim_intro_pcm
 
     if encoding == ContentType.PCM_S24LE:
@@ -47,6 +52,13 @@ def _dbfs(window: bytes, encoding: ContentType) -> float:
         samples = np.frombuffer(window, dtype=_DTYPE[encoding]).astype(np.float64)
         if encoding != ContentType.PCM_F32LE:
             samples /= 32768 if encoding == ContentType.PCM_S16LE else 2147483648
+    return samples
+
+
+def _dbfs(samples: NDArray[np.float64]) -> float:
+    """Compute full-scale RMS across all channels."""
+    import numpy as np  # noqa: PLC0415
+
     power = float(np.mean(samples * samples))
     return 10 * math.log10(power) if power > 0 else -math.inf
 
@@ -55,7 +67,7 @@ def _dbfs(window: bytes, encoding: ContentType) -> float:
 class IntroScan:
     """A single incoming track's lookahead and its media-time offset."""
 
-    threshold: int
+    threshold: int | None
     max_seconds: float
     speed: float = 1.0
     skipped_seconds: float = 0.0
@@ -65,8 +77,7 @@ class IntroScan:
     ) -> AsyncGenerator[bytes]:
         """Replay the retained prefix, then continue reading the same decoder."""
         pending: asyncio.Task[bytes] | None = None
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + _TIMEOUT
+        deadline = time.monotonic() + _TIMEOUT
         buffer = bytearray()
         scanner = _Windows(self.threshold, pcm_format)
         limit = int(self.max_seconds * 10)
@@ -74,17 +85,19 @@ class IntroScan:
             try:
                 # Import only on the opt-in path and include a cold import in the deadline.
                 try:
-                    async with asyncio.timeout_at(deadline):
+                    async with asyncio.timeout(max(0, deadline - time.monotonic())):
                         await asyncio.to_thread(importlib.import_module, "numpy")
                 except TimeoutError:
                     async for chunk in source:
                         yield chunk
                     return
-                while scanner.count < limit and loop.time() < deadline:
+                while scanner.count < limit and time.monotonic() < deadline:
                     # Cancelling anext on timeout would close a slow provider. Hand
                     # that exact read to playback after releasing the buffered prefix.
                     pending = asyncio.create_task(anext(source))
-                    done, _ = await asyncio.wait({pending}, timeout=max(0, deadline - loop.time()))
+                    done, _ = await asyncio.wait(
+                        {pending}, timeout=max(0, deadline - time.monotonic())
+                    )
                     if not done:
                         break
                     read, pending = pending, None
@@ -92,7 +105,7 @@ class IntroScan:
                         buffer.extend(read.result())
                     except StopAsyncIteration:
                         break
-                    if scanner.consume(buffer, limit, deadline):
+                    if await scanner.ready(buffer, limit, deadline):
                         break
                 cut = scanner.cut_bytes
                 self.skipped_seconds = cut / pcm_format.pcm_sample_size * self.speed
@@ -120,33 +133,56 @@ class IntroScan:
 class _Windows:
     """Track complete 100 ms windows without rounding a cut across a PCM frame."""
 
-    threshold: int
+    threshold: int | None
     fmt: AudioFormat
     count: int = 0
     streak: int = 0
     audible: int | None = None
+    drums: DrumBeatDetector | None = field(init=False, default=None)
+    beat: float | None = None
+
+    def __post_init__(self) -> None:
+        if self.threshold is None:
+            self.drums = DrumBeatDetector()
 
     @property
     def cut_bytes(self) -> int:
-        """Keep two windows before the beginning of a sustained three-window hit."""
+        """Keep 200 ms before the first confirmed beat or sustained level change."""
+        if self.beat is not None:
+            frames = max(0, round((self.beat - 0.2) * self.fmt.sample_rate))
+            return frames * self.fmt.channels * (self.fmt.bit_depth // 8)
         if self.streak >= 3:
             return self._offset(max(0, self.count - 5))
         return self.audible or 0
 
-    def consume(self, data: bytearray, limit: int, deadline: float) -> bool:
+    async def ready(self, data: bytearray, limit: int, deadline: float) -> bool:
+        """Keep FFT work off the event loop, including for a large prefetched chunk."""
+        if len(data) < self._offset(self.count + 1):
+            return False
+        if self.drums is not None:
+            return await asyncio.to_thread(self._consume, data, limit, deadline)
+        return self._consume(data, limit, deadline)
+
+    def _consume(self, data: bytearray, limit: int, deadline: float) -> bool:
         """Return whether scanning can finish, retaining the first audible fallback."""
-        loop = asyncio.get_running_loop()
-        while self.count < limit and loop.time() < deadline:
+        while self.count < limit and time.monotonic() < deadline:
             start, end = self._offset(self.count), self._offset(self.count + 1)
             if end > len(data):
                 return False
-            rms = _dbfs(bytes(data[start:end]), self.fmt.content_type)
+            samples = _samples(bytes(data[start:end]), self.fmt.content_type)
+            rms = _dbfs(samples)
             if rms > -45 and self.audible is None:
                 self.audible = start
             self.count += 1
-            self.streak = self.streak + 1 if rms > self.threshold else 0
-            if self.streak == 3:
-                return True
+            if self.drums is not None:
+                self.beat = self.drums.consume(samples, self.fmt.channels)
+                if self.beat is not None:
+                    return True
+            else:
+                assert self.threshold is not None
+                self.streak = self.streak + 1 if rms > self.threshold else 0
+                if self.streak == 3:
+                    return True
         return True
 
     def _offset(self, index: int) -> int:
