@@ -130,6 +130,7 @@ from music_assistant.controllers.streams.constants import (
 )
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
 from music_assistant.controllers.streams.inband_titles import keep_title_state
+from music_assistant.controllers.streams.intro import intro_scan_for
 from music_assistant.controllers.streams.item_claims import ItemClaim, ItemClaims
 from music_assistant.controllers.streams.item_gain import (
     GainStage,
@@ -2936,6 +2937,18 @@ class StreamsAudio:
                         prepared_buffer=incoming_audio_buffer,
                     )
 
+                # Scan after prefetch handover so the overlap and body share one
+                # decoder. Leave initial plays, seeks and planned voice timing intact.
+                intro = None
+                if (
+                    len(flow_log) > 1
+                    and not raw_seek_position
+                    and transition_mode != CrossfadeMode.VOICE_OVER
+                ):
+                    intro = intro_scan_for(self.mass, queue_track, pcm_format, track_playback_speed)
+                    if intro is not None:
+                        item_stream = intro.trim_intro_pcm(item_stream, pcm_format)
+
                 # closing here releases the decoders on an early exit,
                 # instead of leaving them to the garbage collector
                 async with aclosing(item_stream):
@@ -2952,6 +2965,14 @@ class StreamsAudio:
                         total_chunks_received += 1
                         if not first_chunk_received:
                             first_chunk_received = True
+                            if intro is not None and intro.skipped_seconds:
+                                # Keep the existing fade share on top of the media offset.
+                                # Only emitted bytes belong in seconds_streamed.
+                                raw_seek_position += intro.skipped_seconds
+                                queue_track.streamdetails.seek_position += intro.skipped_seconds
+                                play_log_entry.seek_position = (
+                                    queue_track.streamdetails.seek_position
+                                )
                             source_buffer = queue_track.streamdetails.buffer
                             # inform the queue that the track is now loaded in the buffer
                             # so the next track can be preloaded
@@ -3098,7 +3119,8 @@ class StreamsAudio:
                                 fallback_stream = self.get_queue_item_stream(
                                     queue_track,
                                     pcm_format=pcm_format,
-                                    seek_position=int(raw_seek_position),
+                                    seek_position=raw_seek_position,
+                                    exact_seek=bool(intro and intro.skipped_seconds),
                                     playback_speed=track_playback_speed,
                                     raise_on_error=False,
                                     session_id=flow_session_id,
