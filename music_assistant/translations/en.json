@@ -1030,6 +1030,8 @@
   "core.player_queues.config_entries.default_play_action_playlist_track.label": "Playing a track from a playlist",
   "core.player_queues.config_entries.default_play_action_playlist_track.options.play_from_here": "Play from this track onwards",
   "core.player_queues.config_entries.default_play_action_playlist_track.options.play_track": "Play only this track",
+  "core.player_queues.config_entries.flow_master_limiter.description": "Limit peaks in continuous playback to 95% of full scale to prevent clipping during transitions and mixed playlists. Applies from the next stream start.",
+  "core.player_queues.config_entries.flow_master_limiter.label": "Flow master limiter",
   "core.player_queues.config_entries.pause_timeout.description": "How long a player may stay paused before Music Assistant stops it to free the audio it holds. Once stopped, the player shows as idle, and pressing play still continues where you paused. Not every player can stay paused for long.",
   "core.player_queues.config_entries.pause_timeout.label": "Stop a paused player after (seconds)",
   "core.player_queues.config_entries.smart_shuffle_artist_recency.description": "How long an artist you've heard is pushed back by smart shuffle and in dynamic playlists. Kept short, since hearing an artist again sooner is usually fine.",

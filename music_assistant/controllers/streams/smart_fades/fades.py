@@ -12,7 +12,7 @@ from contextlib import aclosing, suppress
 from typing import TYPE_CHECKING
 
 from music_assistant.constants import VERBOSE_LOG_LEVEL
-from music_assistant.controllers.streams.constants import VOICE_OVER_RAMP
+from music_assistant.controllers.streams.constants import FLOW_MASTER_LIMITER, VOICE_OVER_RAMP
 from music_assistant.controllers.streams.smart_fades.filters import (
     Filter,
     StreamingCrossfadeFilter,
@@ -104,6 +104,7 @@ async def _feed_ffmpeg_stdin(
 class SmartFade(ABC):
     """Abstract base class for Smart Fades."""
 
+    master_limiter: bool = False
     filters: list[Filter]
     timing_info: CrossfadeTimingInfo
 
@@ -256,6 +257,9 @@ class SmartFade(ABC):
             "-f",
             pcm_format.content_type.value,
         ]
+        graph = ";".join(self._get_ffmpeg_filters())
+        if self.master_limiter:
+            graph += f",{FLOW_MASTER_LIMITER}"
         return [
             "ffmpeg",
             "-hide_banner",
@@ -268,7 +272,7 @@ class SmartFade(ABC):
             "-i",
             "-",
             "-filter_complex",
-            ";".join(self._get_ffmpeg_filters()),
+            graph,
             # output format matches the input codec format
             "-acodec",
             pcm_format.content_type.name.lower(),

@@ -1400,6 +1400,8 @@
   "provider.spotify.media.folder.genres_and_moods.name": "Genres & Stimmungen",
   "provider.spotify.media.folder.new_releases.name": "Neuerscheinungen",
   "common.config_categories.autoplay": "Automatische Wiedergabe",
+  "core.player_queues.config_entries.flow_master_limiter.label": "Master-Limiter für Flow Mode",
+  "core.player_queues.config_entries.flow_master_limiter.description": "Begrenzt Pegelspitzen im kontinuierlichen Stream auf 95 % des Maximalpegels. Schützt bei Übergängen und gemischten Playlists vor Übersteuerung. Gilt ab dem nächsten Streamstart.",
   "common.config_categories.crossfade": "Crossfade",
   "core.player_queues.config_entries.autoplay_mode.description": "Mit „Autoplay“ läuft die Musik ununterbrochen weiter: Wenn deine Wiedergabeliste zu Ende ist, fügt Music Assistant automatisch weitere Titel hinzu, sodass die Wiedergabe nie unterbrochen wird. Wähle hier aus, welche Titel hinzugefügt werden sollen; aktiviere oder deaktiviere Autoplay über die Steuerelemente des Wiedergabegeräts.\n\nHINWEIS: Autoplay ist immer aktiv, wenn du eine dynamische Wiedergabeliste abspielst.",
   "core.player_queues.config_entries.autoplay_mode.disabled_reasons.similar": "Derzeit ist keine Musik- oder Metadatenquelle verfügbar, die ähnliche Titel bereitstellen kann.",
