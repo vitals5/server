@@ -61,6 +61,7 @@ from music_assistant.controllers.player_queues.helpers import (
     played_from_album,
 )
 from music_assistant.controllers.player_queues.state import RunningPlay
+from music_assistant.controllers.streams.flow_skip import FlowLog
 from music_assistant.controllers.streams.inband_titles import apply_heard_inband_title
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     set_current_user,
@@ -575,6 +576,15 @@ class PlaybackTrackerMixin(_PlayerQueuesBase):
                 # account for any seeking by adding the skipped/seeked seconds
                 playing_entry = play_log_entry
                 queue_index = self.index_by_id(queue.queue_id, play_log_entry.queue_item_id)
+                if (
+                    queue_index is None
+                    and isinstance(flow_log, FlowLog)
+                    and flow_log.skip_duration
+                    and queue.current_item is not None
+                ):
+                    # REPLACE removed the song the player still has buffered. Keep
+                    # the selected item at zero until its log entry reaches the output.
+                    return queue.current_index, 0
                 queue_item = self.get_item(queue.queue_id, queue_index)
                 if queue_item and queue_item.streamdetails:
                     track_sec_skipped = queue_item.streamdetails.seek_position

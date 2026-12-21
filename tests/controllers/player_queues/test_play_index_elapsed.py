@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import time
+from typing import cast
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
-from music_assistant_models.enums import SleepTimerMode
+from music_assistant_models.enums import PlaybackState, QueueOption, SleepTimerMode
 from music_assistant_models.errors import InvalidCommand, MediaNotFoundError
+from music_assistant_models.media_items import Track
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
 
@@ -228,3 +230,72 @@ async def test_play_index_stops_and_reports_a_full_radio_station() -> None:
     assert queue_item.available
     assert ctrl._load_item.await_count == 1
     ctrl.stop.assert_awaited_once_with(QUEUE_ID)
+
+
+@pytest.mark.parametrize("command", ["index", "play", "replace", "next", "previous"])
+async def test_manual_track_change_keeps_the_flow(command: str) -> None:
+    """All routes to a manual start keep the active decoder until its tail is collected."""
+    ctrl, queue, _signals = _controller_with_stale_queue()
+    data = ctrl._queue_data[QUEUE_ID]
+    data.session_id = "live"
+    queue.state = PlaybackState.PLAYING
+    queue.crossfade_enabled = queue.flow_mode = True
+    mass = cast("MagicMock", ctrl.mass)
+    mass.config.get_effective_player_queue_config_value.return_value = True
+    mass.config.get_raw_core_config_value.return_value = 5
+    player = mass.players.get_player.return_value
+    player.playback_state = PlaybackState.PLAYING
+    player.fake_paused = False
+    player.extra_data = {}
+    mass.streams.trigger_flow_skip = AsyncMock(return_value=True)
+    target = data.items[1]
+    target.media_item = Track(item_id="test", provider="test", name="test", provider_mappings=set())
+    if command in ("next", "previous"):
+        if command == "next":
+            ctrl._get_next_index = Mock(return_value=1)  # type: ignore[method-assign]
+            await ctrl.next(QUEUE_ID)
+        else:
+            data.items.reverse()
+            queue.current_index = 1
+            queue.elapsed_time = 0
+            queue.elapsed_time_last_updated = time.time()
+            await ctrl.previous(QUEUE_ID)
+        # Run the existing debounced callback without waiting a real second.
+        step = next(
+            call for call in mass.call_later.call_args_list if call.args[1] == ctrl._move_to_index
+        )
+        await step.args[1](*step.args[2:])
+    elif command == "index":
+        await ctrl.play_index(QUEUE_ID, target.queue_item_id)
+    else:
+        data.items.pop()
+        queue.items = 1
+        await ctrl._enqueue_with_option(QUEUE_ID, [target], QueueOption(command))
+    mass.streams.trigger_flow_skip.assert_awaited_once_with(QUEUE_ID, target)
+    mass.players.play_media.assert_not_awaited()
+    mass.streams.release_queue_streams.assert_not_called()
+    assert data.session_id == "live"
+    assert queue.current_item is target
+    assert queue.current_index == (0 if command in ("replace", "previous") else 1)
+    assert queue.elapsed_time == 0
+
+
+@pytest.mark.parametrize("reason", ["disabled", "per_item", "paused", "zero", "no_stream", "off"])
+async def test_manual_skip_falls_back_to_player_restart(reason: str) -> None:
+    """A refused skip and every disabled prerequisite use the ordinary player start."""
+    ctrl, queue, _signals = _controller_with_stale_queue()
+    queue.state = PlaybackState.PAUSED if reason == "paused" else PlaybackState.PLAYING
+    queue.crossfade_enabled = reason != "off"
+    queue.flow_mode = reason != "per_item"
+    mass = cast("MagicMock", ctrl.mass)
+    mass.config.get_effective_player_queue_config_value.return_value = reason != "disabled"
+    mass.config.get_raw_core_config_value.return_value = 0 if reason == "zero" else 5
+    player = mass.players.get_player.return_value
+    player.playback_state = queue.state
+    player.extra_data = {}
+    mass.streams.trigger_flow_skip = AsyncMock(return_value=False)
+    target = ctrl._queue_data[QUEUE_ID].items[1]
+    target.media_item = Track(item_id="test", provider="test", name="test", provider_mappings=set())
+    await ctrl.play_index(QUEUE_ID, 1)
+    assert mass.streams.trigger_flow_skip.await_count == int(reason == "no_stream")
+    mass.players.play_media.assert_awaited_once()

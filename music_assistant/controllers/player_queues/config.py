@@ -8,7 +8,8 @@ Two related schemas are built from shared builders:
   and the pause timeout.
 * the **per-queue** entries — the same feature settings, but each headline setting gains a "global"
   option (its default) that follows the matching global value, mirroring the ``log_level`` "GLOBAL"
-  pattern. The smart-shuffle recency windows, the crossfade duration and the pause timeout are
+  pattern. The skip crossfade toggle inherits the global boolean as its default.
+  The smart-shuffle recency windows, the crossfade duration and the pause timeout are
   global-only (they can't sensibly follow-or-override per queue), so they appear only in the core
   schema.
 
@@ -30,7 +31,9 @@ from music_assistant_models.enums import (
 
 from music_assistant.constants import (
     CONF_CROSSFADE_MODE,
+    CONF_CROSSFADE_ON_SKIP,
     CONF_ENTRY_CROSSFADE_DURATION,
+    CONF_PLAYER_QUEUES,
     CONF_VALUE_DISABLED,
     CONF_VALUE_ENABLED,
     CONF_VALUE_GLOBAL,
@@ -404,7 +407,7 @@ def _autoplay_entries(
 
 
 def _crossfade_entries(mass: MusicAssistant, *, per_queue: bool) -> list[ConfigEntry]:
-    """Crossfade entries: the global on/off default, mode select and global-only duration."""
+    """Build the crossfade settings for all players or one queue."""
     smart_fades_available = mass.streams.smart_fades_available
     mode_options = [
         ConfigValueOption(CrossfadeMode.STANDARD_CROSSFADE.value),
@@ -442,6 +445,23 @@ def _crossfade_entries(mass: MusicAssistant, *, per_queue: bool) -> list[ConfigE
     if not per_queue:
         # a numeric range can't carry a "global" option, so the duration is global-only
         entries.append(CONF_ENTRY_CROSSFADE_DURATION)
+    # Keep the boolean format of existing overrides. An unset queue inherits
+    # the current global value both in the settings form and during playback.
+    skip_default = False
+    if per_queue:
+        skip_default = (
+            mass.config.get_raw_core_config_value(CONF_PLAYER_QUEUES, CONF_CROSSFADE_ON_SKIP, False)
+            is True
+        )
+    entries.append(
+        ConfigEntry(
+            key=CONF_CROSSFADE_ON_SKIP,
+            type=ConfigEntryType.BOOLEAN,
+            default_value=skip_default,
+            category=CATEGORY_CROSSFADE,
+            requires_reload=per_queue,
+        )
+    )
     return entries
 
 

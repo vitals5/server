@@ -225,23 +225,10 @@ class QueueLoaderMixin(_PlayerQueuesBase):
 
         # handle replace: swap the queue's contents for the new items in one step
         if option == QueueOption.REPLACE:
-            # a prewarm still running for the old next track has nothing left to prepare once the
-            # swap took that item off the queue
-            self.mass.cancel_task(f"prepare_next_audio_buffer_{queue_id}")
             # the replace starts playback: from the release of the outgoing audio until its
             # track plays it is the queue's own play action
             with self._own_play_action(queue_id):
-                # Release the audio the outgoing items hold while they are still on the queue:
-                # the track being started needs their source slot, and once they are swapped out
-                # nothing reaches them any more.
-                await self._cleanup_queue_audio_data(queue_id)
-                # the player is still on the old index, so drop it: the swap would otherwise hand
-                # it a "next" item taken from the new list at that position. play_index sets the
-                # real one.
-                queue.index_in_buffer = None
-                # playback starts over below, and play_index reads this to decide whether to
-                # honour a stored resume position
-                queue.ended = False
+                await self._prepare_queue_replacement(queue_id)
                 if pin_first:
                     await self._load_pinned_first(
                         queue_id,
@@ -1603,13 +1590,7 @@ class QueueLoaderMixin(_PlayerQueuesBase):
                 # starts playback is the queue's own play action
                 play_action.enter_context(self._own_play_action(queue_id))
             if option == QueueOption.REPLACE:
-                # as on the linear path: end the prewarm of the old next track, release the
-                # outgoing audio while its items are still on the queue, and drop the stale
-                # position
-                self.mass.cancel_task(f"prepare_next_audio_buffer_{queue_id}")
-                await self._cleanup_queue_audio_data(queue_id)
-                queue.index_in_buffer = None
-                queue.ended = False
+                await self._prepare_queue_replacement(queue_id)
             discarded = (
                 []
                 if option == QueueOption.REPLACE
@@ -1895,6 +1876,18 @@ class QueueLoaderMixin(_PlayerQueuesBase):
         # the cancelled buffer stays attached: it marks the source as aborted for
         # the flow stream's accounting and fails is_valid() for any later reuse
         await audio_buffer.clear()
+
+    async def _prepare_queue_replacement(self, queue_id: str) -> None:
+        """Release the old queue's audio unless the running flow still needs its tail."""
+        queue = self._queue_data[queue_id].queue
+        self.mass.cancel_task(f"prepare_next_audio_buffer_{queue_id}")
+        # The flow's claim keeps the outgoing reader alive across the swap.
+        # Other buffers leave scope when update_items replaces the list.
+        if not self._can_skip_in_flow(queue):
+            await self._cleanup_queue_audio_data(queue_id)
+        # No position in the old list describes a successor in its replacement.
+        queue.index_in_buffer = None
+        queue.ended = False
 
     async def _start_queue(self, queue_id: str, start_index: int) -> None:
         """Let every plugin prepare the newly enqueued media, then start playing it."""

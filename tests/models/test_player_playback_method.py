@@ -12,7 +12,7 @@ import pytest
 from music_assistant_models.enums import PlayerFeature
 
 import music_assistant.providers
-from music_assistant.constants import CONF_PLAYBACK_METHOD, PlaybackMethod
+from music_assistant.constants import CONF_CROSSFADE_ON_SKIP, CONF_PLAYBACK_METHOD, PlaybackMethod
 from music_assistant.controllers.config.migrations import _migrate_flow_mode_to_playback_method
 from music_assistant.models.player_protocol import PlayerProtocol
 from music_assistant.providers._demo_player_provider.player import DemoPlayer
@@ -609,3 +609,29 @@ def test_a_class_that_overrides_requires_flow_mode_is_warned_about_once(
     assert len(warnings) == 1
     assert "_OutsideProtocol overrides requires_flow_mode" in warnings[0]
     assert "declare playback_methods instead" in warnings[0]
+
+
+@pytest.mark.parametrize("stored", [PlaybackMethod.PLAYER_QUEUE, PlaybackMethod.TRACK_BY_TRACK])
+def test_skip_crossfade_follows_playback_owner_and_restores_method(stored: PlaybackMethod) -> None:
+    """Resolve the group queue while grouped and leave the device preference unchanged."""
+    protocol = _protocol(PlayerProtocol, stored, QUEUE_FEATURES)
+    player = protocol._player = MagicMock(player_id="speaker")
+    mass = player.mass
+    mass.players.get_playback_owner.return_value = MagicMock(player_id="group")
+    mass.player_queues.queue_id_for.side_effect = {"speaker": "own", "group": "shared"}.__getitem__
+    choices = {"shared": True, "own": False}
+    mass.config.get_effective_player_queue_config_value.side_effect = (
+        lambda queue_id, key, default: (
+            choices[queue_id] if key == CONF_CROSSFADE_ON_SKIP else default
+        )
+    )
+    assert protocol.playback_method is PlaybackMethod.CONTINUOUS
+    assert protocol.flow_mode
+    assert protocol.mixes_item_boundaries
+    mass.players.get_playback_owner.return_value = player
+    assert protocol.playback_method is stored
+    choices["own"] = True
+    assert protocol.flow_mode
+    choices["own"] = False
+    assert protocol.playback_method is stored
+    assert protocol.config.get_value(CONF_PLAYBACK_METHOD) == stored
