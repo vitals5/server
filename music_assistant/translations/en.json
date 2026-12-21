@@ -1040,7 +1040,7 @@
   "core.player_queues.config_entries.dj_bpm_sync.label": "Match tempo during bass swaps",
   "core.player_queues.config_entries.dj_intro_skip_max_seconds.description": "Scan at most a quarter of the track and never more than this many seconds.",
   "core.player_queues.config_entries.dj_intro_skip_max_seconds.label": "Maximum intro scan (seconds)",
-  "core.player_queues.config_entries.dj_intro_skip_mode.description": "In continuous playback, skip quiet intros or search for three regularly spaced drum hits on incoming tracks. Keep 200 ms before the first hit. If no beat is found, keep the audible intro. Scanning can delay a transition by up to 2.5 seconds.",
+  "core.player_queues.config_entries.dj_intro_skip_mode.description": "In continuous playback, skip quiet intros or look for four consecutive kicks or snare hits at a steady tempo on incoming tracks. Keep 200 ms before the first hit. If no beat is found, keep the audible intro. Scanning can delay a transition by up to 2.5 seconds.",
   "core.player_queues.config_entries.dj_intro_skip_mode.label": "Skip quiet intros",
   "core.player_queues.config_entries.dj_intro_skip_mode.options.aggressive": "Aggressive (-16 dBFS)",
   "core.player_queues.config_entries.dj_intro_skip_mode.options.drum_beat": "Find drum beat",

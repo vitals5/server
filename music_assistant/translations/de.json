@@ -1424,7 +1424,7 @@
   "core.player_queues.config_entries.flow_master_limiter.label": "Master-Limiter für Flow Mode",
   "core.player_queues.config_entries.flow_master_limiter.description": "Begrenzt Pegelspitzen im kontinuierlichen Stream auf 95 % des Maximalpegels. Schützt bei Übergängen und gemischten Playlists vor Übersteuerung. Gilt ab dem nächsten Streamstart.",
   "core.player_queues.config_entries.dj_intro_skip_mode.label": "Leise Intros überspringen",
-  "core.player_queues.config_entries.dj_intro_skip_mode.description": "Überspringt im Flow Mode leise Intros oder sucht bei nachfolgenden Titeln drei regelmäßige Schlagzeugimpulse. Die Wiedergabe beginnt 200 ms vor dem ersten Schlag. Ohne erkannten Beat bleibt das hörbare Intro erhalten. Die Analyse kann den Übergang um bis zu 2,5 Sekunden verzögern.",
+  "core.player_queues.config_entries.dj_intro_skip_mode.description": "Überspringt im Flow Mode leise Intros oder sucht bei nachfolgenden Titeln vier aufeinanderfolgende Kick- oder Snare-Schläge in gleichmäßigem Abstand. Die Wiedergabe beginnt 200 ms vor dem ersten Schlag. Ohne erkannten Beat bleibt das hörbare Intro erhalten. Die Analyse kann den Übergang um bis zu 2,5 Sekunden verzögern.",
   "core.player_queues.config_entries.dj_intro_skip_mode.options.drum_beat": "Drumbeat suchen",
   "core.player_queues.config_entries.dj_intro_skip_mode.options.off": "Aus",
   "core.player_queues.config_entries.dj_intro_skip_mode.options.silence": "Stille (-40 dBFS)",

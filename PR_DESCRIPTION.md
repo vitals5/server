@@ -46,8 +46,10 @@ buffered at the speaker can delay a skip by roughly 2–10 seconds.
   back to integer PCM.
 - **Skip quiet intros** starts with the second track, including a manual
   skip. The level modes require three consecutive 100 ms windows above
-  the threshold. **Find drum beat** looks for three regularly spaced
-  bass drum or broadband percussion attacks, even over a loud opening.
+  the threshold. **Find drum beat** requires four consecutive attacks at a
+  consistent tempo in one drum family. It checks the low-frequency
+  body and decay of kicks and the noise spectrum of snares. Short
+  sub-bass synth notes can still resemble electronic kicks.
   Both approaches retain 200 ms of lead-in. Scanning stops at the smaller of the
   configured limit and 25% of the track, or after 2.5 seconds of wall time.
   On timeout or without a clear match, playback starts at the first audible window

@@ -84,7 +84,7 @@
     },
     "dj_intro_skip_mode": {
       "label": "Skip quiet intros",
-      "description": "In continuous playback, skip quiet intros or search for three regularly spaced drum hits on incoming tracks. Keep 200 ms before the first hit. If no beat is found, keep the audible intro. Scanning can delay a transition by up to 2.5 seconds.",
+      "description": "In continuous playback, skip quiet intros or look for four consecutive kicks or snare hits at a steady tempo on incoming tracks. Keep 200 ms before the first hit. If no beat is found, keep the audible intro. Scanning can delay a transition by up to 2.5 seconds.",
       "options": {
         "off": "Off",
         "silence": "Silence (-40 dBFS)",
