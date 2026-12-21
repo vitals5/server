@@ -949,6 +949,7 @@ the global value.
 | `autoplay_playlist` | global and per queue | none | `autoplay.py`, from the level the mode comes from |
 | `crossfade_enabled` | global | off | `controller.py`, for a queue without a pinned override |
 | `crossfade_mode` | global and per queue | smart crossfade when available, else standard | the Streams Controller |
+| `dj_outro_trim_mode` | global | off | In continuous playback, start a music crossfade after two seconds below -40 or -20 dBFS within the final 25 seconds. Preserve the source duration. |
 | `crossfade_duration` | global | 8 seconds (3-15) | the Streams Controller, for a standard crossfade |
 | `volume_normalization` | global and per queue | on | the Streams Controller |
 | `pause_timeout` | global | 30 seconds (30-240) | `controller.py`, the pause watcher |

@@ -36,6 +36,15 @@
       "label": "Enable crossfade by default",
       "description": "Each queue's player controls can still turn it on or off individually. A player whose playback method can not crossfade plays without it."
     },
+    "dj_outro_trim_mode": {
+      "label": "Fade early on quiet outros",
+      "description": "In continuous playback, start the next crossfade after two quiet seconds within the final 25 seconds of a music track. Applies to tracks at least 20 seconds long.",
+      "options": {
+        "off": "Off",
+        "silence": "Silence (below -40 dBFS)",
+        "energy_drop": "Quiet fade-out (below -20 dBFS)"
+      }
+    },
     "crossfade_duration": {
       "label": "Standard crossfade duration (seconds)",
       "description": "How long the standard crossfade overlaps the end of one track with the start of the next."
