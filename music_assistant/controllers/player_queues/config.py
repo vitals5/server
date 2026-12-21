@@ -481,6 +481,7 @@ def _crossfade_entries(mass: MusicAssistant, *, per_queue: bool) -> list[ConfigE
                     ConfigValueOption("silence"),
                     ConfigValueOption("quiet_intro"),
                     ConfigValueOption("aggressive"),
+                    ConfigValueOption("drum_beat"),
                 ],
                 category=CATEGORY_CROSSFADE,
             )

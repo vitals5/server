@@ -28,9 +28,10 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
 
+@pytest.mark.parametrize("mode", ["quiet_intro", "drum_beat"])
 @pytest.mark.parametrize("manual", [False, True])
 async def test_quick_cut_skips_intro_and_limits_peaks(
-    monkeypatch: pytest.MonkeyPatch, *, manual: bool
+    monkeypatch: pytest.MonkeyPatch, mode: str, *, manual: bool
 ) -> None:
     """The actual mixer must keep a 1.5 s blend, 200 ms preroll and the media clock."""
     first = flow_queue_item("a", "A", 40)
@@ -50,7 +51,7 @@ async def test_quick_cut_skips_intro_and_limits_peaks(
     settings = {
         CONF_CROSSFADE_DURATION: 8,
         CONF_DJ_TRANSITION_PRESET: "quick_cut",
-        CONF_DJ_INTRO_SKIP_MODE: "quiet_intro",
+        CONF_DJ_INTRO_SKIP_MODE: mode,
         CONF_FLOW_MASTER_LIMITER: True,
     }
     mass.config.get_raw_core_config_value.side_effect = lambda _core, key, default: settings.get(
@@ -67,6 +68,16 @@ async def test_quick_cut_skips_intro_and_limits_peaks(
         if item is first:
             for _ in range(40):
                 yield tone
+        elif mode == "drum_beat":
+            # A loud opening followed by 120 BPM kicks. The level-based
+            # mode would keep the entire intro on this input.
+            keys = np.frombuffer(tone, dtype="<i2") * 0.3
+            for _ in range(8):
+                yield keys.astype("<i2").tobytes()
+            t = np.arange(4000) / 8000
+            kicks = np.tile(np.repeat(18000 * np.sin(2 * np.pi * 65 * t) * np.exp(-18 * t), 2), 2)
+            for _ in range(32):
+                yield (keys + kicks).astype("<i2").tobytes()
         else:
             yield bytes(8 * SAMPLE_SIZE)
             for _ in range(32):
@@ -82,11 +93,13 @@ async def test_quick_cut_skips_intro_and_limits_peaks(
     output = b"".join([part async for part in stream])
     log = data.flow_mode_stream_log
     assert len(log) == 2
-    assert log[1].seek_position == pytest.approx(9.3)
-    assert log[1].seconds_streamed == pytest.approx(30.7)
+    # The synthetic kick peaks one 20 ms hop after the keys-only section.
+    skipped = 7.82 if mode == "drum_beat" else 7.8
+    assert log[1].seek_position == pytest.approx(skipped + 1.5)
+    assert log[1].seconds_streamed == pytest.approx(40 - skipped - 1.5)
     assert target.streamdetails.duration == pytest.approx(40)
     if manual:
         assert len(first_part) == SAMPLE_SIZE
-        assert len(output) == round(32.2 * SAMPLE_SIZE)
+        assert len(output) == round((40 - skipped) * SAMPLE_SIZE)
         mix = np.frombuffer(output[: round(1.5 * SAMPLE_SIZE)], dtype="<i2")
         assert 30000 < np.max(np.abs(mix)) <= 31131

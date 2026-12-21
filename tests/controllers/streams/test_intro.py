@@ -64,10 +64,10 @@ async def test_intro_preserves_attack(encoding: ContentType, depth: int) -> None
     assert out == data[round(7.8 * fmt.pcm_sample_size) :]
 
 
-def _config() -> Any:
+def _config(mode: str = "quiet_intro") -> Any:
     mass = MagicMock()
     mass.config.get_raw_core_config_value.side_effect = lambda _core, key, default: (
-        "quiet_intro" if key == CONF_DJ_INTRO_SKIP_MODE else default
+        mode if key == CONF_DJ_INTRO_SKIP_MODE else default
     )
     return mass
 
@@ -181,3 +181,63 @@ async def test_mode_thresholds(threshold: int, cut: float) -> None:
     output = b"".join([part async for part in scan.trim_intro_pcm(_parts(data), PCM)])
     assert scan.skipped_seconds == pytest.approx(cut)
     assert output == data[round(cut * PCM.pcm_sample_size) :]
+
+
+def _drums(hits: list[float], *, snare: bool = False, sample_rate: int = 8000) -> bytes:
+    """Loud continuous keys with decaying hits, interleaved as opposite-phase stereo."""
+    t = np.arange(10 * sample_rate) / sample_rate
+    signal = 0.18 * np.sin(2 * np.pi * 440 * t) + 0.11 * np.sin(2 * np.pi * 330 * t)
+    dt = np.arange(sample_rate // 4) / sample_rate
+    rng = np.random.default_rng(42)
+    for position in hits:
+        start = round(position * sample_rate)
+        if snare:
+            hit = 0.18 * rng.standard_normal(len(dt)) * np.exp(-36 * dt)
+        else:
+            phase = 58 * dt + 1.6 * (1 - np.exp(-50 * dt))
+            hit = 0.6 * np.sin(2 * np.pi * phase) * np.exp(-16 * dt)
+        signal[start : start + len(dt)] += hit
+    return (np.column_stack((signal, -signal)) * 32767).astype("<i2").tobytes()
+
+
+@pytest.mark.parametrize(
+    ("bpm", "rate", "snare"),
+    [(70, 8000, False), (128, 44100, False), (190, 48000, False), (120, 8000, True)],
+)
+async def test_drum_mode_skips_loud_melodic_intro(bpm: int, rate: int, *, snare: bool) -> None:
+    """Ignore a stray hit, confirm the rhythm and retain the attack of its first beat."""
+    fmt = AudioFormat(
+        content_type=ContentType.PCM_S16LE, sample_rate=rate, bit_depth=16, channels=2
+    )
+    item = flow_queue_item("b", "B", 40)
+    scan = intro_scan_for(_config("drum_beat"), cast("Any", item), fmt, 1)
+    assert scan is not None
+    data = _drums([1.55, *(6.11 + n * 60 / bpm for n in range(4))], snare=snare, sample_rate=rate)
+    output = b"".join([part async for part in scan.trim_intro_pcm(_parts(data), fmt)])
+    assert scan.skipped_seconds == pytest.approx(5.91, abs=0.04)
+    assert output == data[round(scan.skipped_seconds * fmt.pcm_sample_size) :]
+
+
+@pytest.mark.parametrize("hits", [[], [2.0], [1.0, 1.4, 2.18], [0.05, 0.55, 1.05], [4.5, 5, 5.5]])
+async def test_drum_mode_protects_the_start(hits: list[float]) -> None:
+    """Keep music with no pulse, irregular hits, an immediate beat or a late beat."""
+    data = _drums(hits)
+    scan = intro_scan_for(_config("drum_beat"), cast("Any", flow_queue_item("b", "B", 20)), PCM, 1)
+    assert scan is not None
+    assert scan.max_seconds == 5
+    output = b"".join([part async for part in scan.trim_intro_pcm(_parts(data), PCM)])
+    assert scan.skipped_seconds == 0
+    assert output == data
+
+
+async def test_drum_mode_ignores_stationary_noise() -> None:
+    """Chance fluctuations in steady noise must not act as a bass drum pattern."""
+    fmt = AudioFormat(
+        content_type=ContentType.PCM_F32LE, sample_rate=8000, bit_depth=32, channels=1
+    )
+    data = np.random.default_rng(5).normal(0, 0.12, 20 * fmt.sample_rate).astype("<f4").tobytes()
+    scan = intro_scan_for(_config("drum_beat"), cast("Any", flow_queue_item("b", "B", 100)), fmt, 1)
+    assert scan is not None
+    output = b"".join([part async for part in scan.trim_intro_pcm(_parts(data), fmt)])
+    assert scan.skipped_seconds == 0
+    assert output == data
