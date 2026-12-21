@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import math
 from collections.abc import AsyncGenerator
 from contextlib import aclosing, suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-import numpy as np
 from music_assistant_models.enums import ContentType, MediaType
 
 from music_assistant.constants import (
@@ -35,6 +35,8 @@ _TIMEOUT = 2.5
 
 def _dbfs(window: bytes, encoding: ContentType) -> float:
     """Compute full-scale RMS across all interleaved samples of one window."""
+    import numpy as np  # noqa: PLC0415 - loaded off the event loop by trim_intro_pcm
+
     if encoding == ContentType.PCM_S24LE:
         # Sign-extend the high byte before combining the three little-endian bytes.
         data = np.frombuffer(window, dtype=np.uint8).reshape(-1, 3)
@@ -70,6 +72,14 @@ class IntroScan:
         limit = int(self.max_seconds * 10)
         async with aclosing(source):
             try:
+                # Import only on the opt-in path and include a cold import in the deadline.
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        await asyncio.to_thread(importlib.import_module, "numpy")
+                except TimeoutError:
+                    async for chunk in source:
+                        yield chunk
+                    return
                 while scanner.count < limit and loop.time() < deadline:
                     # Cancelling anext on timeout would close a slow provider. Hand
                     # that exact read to playback after releasing the buffered prefix.
