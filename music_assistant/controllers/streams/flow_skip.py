@@ -4,14 +4,30 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import aclosing
+from math import isfinite
 from typing import TYPE_CHECKING
 
 from music_assistant_models.player_queue import PlayLogEntry
+
+from music_assistant.constants import MIN_CROSSFADE_DURATION
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
     from music_assistant_models.queue_item import QueueItem
+
+
+def cue_allowed(item: QueueItem, position: int) -> bool:
+    """Check a nonzero cue against the resolved provider and its remaining audio."""
+    details = item.streamdetails
+    return (
+        details is not None
+        and not details.is_realtime
+        and details.allow_seek
+        and details.duration is not None
+        and isfinite(details.duration)
+        and 0 < position < details.duration - MIN_CROSSFADE_DURATION
+    )
 
 
 class FlowLog(list[PlayLogEntry]):
@@ -28,14 +44,24 @@ class FlowLog(list[PlayLogEntry]):
         self.target_seek_position = 0
         self.skip_duration = 0.0
         self.cue_tempos: dict[int, tuple[float, float]] = {}
+        self.allow_cue_restart = True
+        self.resolving_transition = False
         self.mixing_skip = False
         self._stream: AsyncGenerator[bytes] | None = None
         self._reader: asyncio.Task[object] | None = None
         self._closed = asyncio.Event()
 
-    def request(self, target: QueueItem, duration: float, seek_position: int = 0) -> None:
+    def request(
+        self,
+        target: QueueItem,
+        duration: float,
+        seek_position: int = 0,
+        *,
+        allow_cue_restart: bool = True,
+    ) -> None:
         """Replace an unconsumed request without starting a second producer."""
         self.skip_duration = duration
+        self.allow_cue_restart = allow_cue_restart
         self.target, self.target_seek_position = target, seek_position
         self.skip_event.set()
 

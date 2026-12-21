@@ -3,23 +3,32 @@
 from __future__ import annotations
 
 import time
+from functools import partial
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
-from music_assistant_models.enums import PlaybackState, QueueOption, SleepTimerMode
+from music_assistant_models.enums import CrossfadeMode, PlaybackState, QueueOption, SleepTimerMode
 from music_assistant_models.errors import InvalidCommand, MediaNotFoundError
 from music_assistant_models.media_items import Track
 from music_assistant_models.player_queue import PlayerQueue
 from music_assistant_models.queue_item import QueueItem
+from music_assistant_models.streamdetails import StreamDetails
 
-from music_assistant.constants import CONF_DJ_MODE_ENABLED
+from music_assistant.constants import CONF_CROSSFADE_DURATION, CONF_DJ_MODE_ENABLED
 from music_assistant.controllers.player_queues import PlayerQueuesController
 from music_assistant.controllers.player_queues.state import PlayerQueueData, SleepTimerTarget
+from music_assistant.controllers.streams import StreamsController
+from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
 from music_assistant.controllers.streams.flow_skip import FlowLog
 from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
 from tests.common import bare_queue_controller
+from tests.controllers.streams.transition_rig import (
+    PROVIDER_ALBUM,
+    TEST_PCM_FORMAT,
+    album_queue_item,
+)
 
 QUEUE_ID = "q1"
 STALE_ELAPSED = 43_217.7
@@ -334,3 +343,133 @@ async def test_failed_cue_restarts_once_at_position(stale: bool) -> None:
     else:
         mass.players.play_media.assert_awaited_once()
         assert queue.elapsed_time == 30
+
+
+def _playing_album() -> tuple[PlayerQueuesController, FlowLog, QueueItem]:
+    """Two tracks with the automatic same-album crossfade disabled."""
+    ctrl, queue, _signals = _controller_with_stale_queue()
+    data = ctrl._queue_data[QUEUE_ID]
+    data.items = [album_queue_item(name, PROVIDER_ALBUM) for name in ("a", "b")]
+    for item in data.items:
+        item.queue_id = QUEUE_ID
+        item.streamdetails = StreamDetails(
+            provider="test",
+            item_id=item.queue_item_id,
+            audio_format=TEST_PCM_FORMAT,
+            duration=180,
+            allow_seek=True,
+        )
+    queue.state = PlaybackState.PLAYING
+    queue.crossfade_enabled = queue.flow_mode = True
+    data.session_id = "live"
+    log = FlowLog(data.session_id)
+    data.flow_mode_stream_log = log
+    queue.current_item = log.current = data.items[0]
+    mass = cast("MagicMock", ctrl.mass)
+    mass.config.get_effective_player_queue_config_value.return_value = True
+    settings = {CONF_DJ_MODE_ENABLED: True, CONF_CROSSFADE_DURATION: 15}
+    mass.config.get_raw_core_config_value.side_effect = lambda _, key, default: settings.get(
+        key, default
+    )
+    player = mass.players.get_player.return_value
+    player.playback_state = PlaybackState.PLAYING
+    player.extra_data = {}
+    mass.player_queues = ctrl
+    mass.streams.mass = mass
+    mass.streams.audio = StreamsAudio(mass)
+    mass.streams.get_crossfade_mode.return_value = CrossfadeMode.STANDARD_CROSSFADE
+    mass.streams.trigger_flow_skip = partial(StreamsController.trigger_flow_skip, mass.streams)
+    return ctrl, log, data.items[1]
+
+
+async def test_explicit_transition_overrides_only_automatic_album_rule() -> None:
+    """An explicit transition may mix this album, including a cue, without changing policy."""
+    ctrl, log, target = _playing_album()
+    mass = cast("MagicMock", ctrl.mass)
+    assert not await mass.streams.trigger_flow_skip(QUEUE_ID, target)
+    assert await ctrl.flow_transition(QUEUE_ID, "a", "b", 48) == {"status": "accepted"}
+    assert log.target is target
+    assert log.target_seek_position == 48
+    assert log.skip_duration == 15
+    assert ctrl._queue_data[QUEUE_ID].queue.elapsed_time == 48
+    assert await ctrl.flow_transition(QUEUE_ID, "a", "b") == {"status": "already_buffered"}
+    assert log.take_target() == (target, 48)
+    await ctrl.restart_failed_cue(target, 48, log)
+    mass.players.play_media.assert_not_awaited()
+    mass.streams.release_queue_streams.assert_not_called()
+    assert not await mass.streams.trigger_flow_skip(QUEUE_ID, target)
+
+
+@pytest.mark.parametrize(
+    ("case", "status"),
+    [
+        ("ahead", "already_buffered"),
+        ("late", "already_buffered"),
+        ("seek", "not_ready"),
+        ("replaced", "not_ready"),
+        ("live", "not_mixable"),
+        ("same_track", "not_mixable"),
+        ("nonseekable", "invalid_cue"),
+        ("end", "invalid_cue"),
+        ("unknown", "invalid_cue"),
+        ("negative", "invalid_cue"),
+        ("error", "unavailable"),
+        ("missing", "unavailable"),
+        ("stale", "source_changed"),
+        ("mixing", "busy"),
+        ("seeking", "busy"),
+        ("resolving", "busy"),
+    ],
+)
+async def test_refused_transition_never_restarts(case: str, status: str) -> None:
+    """A refusal leaves the queue, original player stream and cue untouched."""
+    ctrl, log, target = _playing_album()
+    data = ctrl._queue_data[QUEUE_ID]
+    source = data.items[0]
+    details = target.streamdetails
+    assert details is not None
+    cue = 48
+    if case == "ahead":
+        log.current = target
+    elif case == "late":
+        cast("AsyncMock", ctrl._load_item).side_effect = lambda _: setattr(log, "current", target)
+    elif case == "seek":
+        data.queue.flow_mode = False
+    elif case == "replaced":
+        cast("AsyncMock", ctrl._load_item).side_effect = lambda _: setattr(
+            data, "flow_mode_stream_log", FlowLog("live")
+        )
+    elif case == "live":
+        details.is_realtime = True
+        cue = 0
+    elif case == "same_track":
+        target.media_item = source.media_item
+    elif case == "nonseekable":
+        details.allow_seek = False
+    elif case == "end":
+        cue = 177
+    elif case == "negative":
+        cue = -1
+    elif case == "unknown":
+        details.duration = None
+    elif case == "error":
+        cast("AsyncMock", ctrl._load_item).side_effect = MediaNotFoundError("unavailable")
+    elif case == "seeking":
+        data.transitioning = True
+    elif case == "resolving":
+        log.resolving_transition = True
+    elif case == "mixing":
+        log.mixing_skip = True
+    result = await ctrl.flow_transition(
+        QUEUE_ID, "stale" if case == "stale" else "a", "missing" if case == "missing" else "b", cue
+    )
+    assert result == {"status": status}
+    assert log.resolving_transition == (case == "resolving")
+    if case in ("ahead", "seek", "stale", "mixing"):
+        cast("AsyncMock", ctrl._load_item).assert_not_awaited()
+    assert data.queue.current_item is source
+    assert data.queue.elapsed_time == STALE_ELAPSED
+    assert not log.skip_event.is_set()
+    mass = cast("MagicMock", ctrl.mass)
+    mass.players.play_media.assert_not_awaited()
+    mass.streams.release_queue_streams.assert_not_called()

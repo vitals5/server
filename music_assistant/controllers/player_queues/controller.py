@@ -127,7 +127,7 @@ from music_assistant.controllers.player_queues.stream_slots import StreamSlotsMi
 from music_assistant.controllers.players.constants import SwitchedOffAction
 from music_assistant.controllers.streams.constants import get_standard_crossfade_duration
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
-from music_assistant.controllers.streams.flow_skip import FlowLog
+from music_assistant.controllers.streams.flow_skip import FlowLog, cue_allowed
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     has_player_access,
@@ -2649,6 +2649,66 @@ class PlayerQueuesController(
             return None
         return protocol
 
+    @api_command(
+        "player_queues/flow_transition",
+        required_scope=Scope.QUEUES_CONTROL,
+        allow_impersonation=True,
+    )
+    async def flow_transition(
+        self,
+        queue_id: str,
+        source_queue_item_id: str,
+        queue_item_id: str,
+        seek_position: int = 0,
+    ) -> dict[str, str]:
+        """
+        Request a mix between two specific tracks without falling back to a player start.
+
+        The caller explicitly chooses the boundary, even within an album. Only an
+        accepted request moves the queue. Acceptance does not guarantee that the
+        provider will deliver the incoming audio in time.
+
+        :param queue_id: The playing queue.
+        :param source_queue_item_id: The item the caller expects to mix out of.
+        :param queue_item_id: The item to mix into.
+        :param seek_position: Incoming cue in whole seconds, or zero for the normal start.
+        """
+        self._check_player_permission(queue_id)
+        data = self.queue_data_or_none(queue_id)
+        if data is None or not isinstance(log := data.flow_mode_stream_log, FlowLog):
+            return {"status": "not_ready"}
+        if reason := self._transition_blocker(data, log, source_queue_item_id, queue_item_id):
+            return {"status": reason}
+        item = self.get_item(queue_id, queue_item_id)
+        if item is None or item.media_type != MediaType.TRACK or not item.available:
+            return {"status": "unavailable"}
+        if seek_position < 0:
+            return {"status": "invalid_cue"}
+        log.resolving_transition = True
+        try:
+            await self._load_item(item)
+        except MusicAssistantError as err:
+            self.logger.warning("Cannot resolve transition to %s: %s", item.name, err)
+            return {"status": "unavailable"}
+        finally:
+            log.resolving_transition = False
+
+        # Resolving a provider may outlive a seek, a queue edit or a natural fade.
+        if reason := self._transition_blocker(data, log, source_queue_item_id, queue_item_id):
+            return {"status": reason}
+        index = self.index_by_id(queue_id, queue_item_id)
+        if index is None or data.items[index] is not item or not item.available:
+            return {"status": "unavailable"}
+        if seek_position and not cue_allowed(item, seek_position):
+            return {"status": "invalid_cue"}
+        if not await self.mass.streams.trigger_flow_skip(
+            queue_id, item, seek_position=seek_position, transition_only=True
+        ):
+            return {"status": "not_mixable"}
+        self._drop_pending_step(queue_id)
+        self._record_flow_skip(data, index, item, seek_position)
+        return {"status": "accepted"}
+
     async def restart_failed_cue(self, item: QueueItem, position: int, log: FlowLog) -> None:
         """Retry once through the player, unless a newer command owns the queue."""
         data = self.queue_data_or_none(item.queue_id)
@@ -2656,6 +2716,7 @@ class PlayerQueuesController(
             data is not None
             and data.session_id == log.session_id
             and data.flow_mode_stream_log is log
+            and log.allow_cue_restart
             and data.queue.current_item is item
             and data.queue.state == PlaybackState.PLAYING
             and not log.skip_event.is_set()
@@ -3608,6 +3669,37 @@ class PlayerQueuesController(
         with self.mass.players.without_member_power_on():
             await self.play_index(queue_id, index)
 
+    def _transition_blocker(
+        self, data: PlayerQueueData, log: FlowLog, source_id: str, target_id: str
+    ) -> str | None:
+        """Check both the audible item and the producer, which can run ahead of playback."""
+        queue = data.queue
+        if (
+            self.queue_data_or_none(queue.queue_id) is not data
+            or data.flow_mode_stream_log is not log
+            or not log.running
+            or not data.session_id
+            or data.session_id != log.session_id
+            or not self._can_skip_in_flow(queue)
+            or log.current is None
+            or queue.current_item is None
+        ):
+            return "not_ready"
+        if log.current.queue_item_id == target_id or (
+            log.target is not None and log.target.queue_item_id == target_id
+        ):
+            return "already_buffered"
+        if (
+            data.transitioning
+            or log.resolving_transition
+            or log.skip_event.is_set()
+            or log.mixing_skip
+        ):
+            return "busy"
+        if log.current.queue_item_id != source_id or queue.current_item.queue_item_id != source_id:
+            return "source_changed"
+        return None
+
     def _can_skip_in_flow(self, queue: PlayerQueue) -> bool:
         """Check the live player and queue settings before disturbing playback."""
         if not (
@@ -3652,11 +3744,18 @@ class PlayerQueuesController(
             queue_id, item, seek_position=seek_position
         ):
             return False
+        self._record_flow_skip(data, index, item, seek_position)
+        return True
+
+    def _record_flow_skip(
+        self, data: PlayerQueueData, index: int, item: QueueItem, seek_position: int
+    ) -> None:
+        """Publish the new position only once the producer accepted the request."""
+        queue_id = data.queue.queue_id
         self.mass.cancel_task(f"prepare_next_audio_buffer_{queue_id}")
         self._make_start_item_current(queue_id, data, index, item, seek_position)
-        queue.next_item = self.get_next_item(queue_id, index)
+        data.queue.next_item = self.get_next_item(queue_id, index)
         self.signal_update(queue_id)
-        return True
 
     async def _play_index(
         self,

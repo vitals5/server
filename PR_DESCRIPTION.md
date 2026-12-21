@@ -9,6 +9,7 @@ then target upstream dev once the preset change has landed. The cue branch build
 | --- | --- |
 | [feat/manual-skip-crossfade](https://github.com/vitals5/server/tree/feat/manual-skip-crossfade) | Manual transitions in a running flow, global default, queue overrides and automatic continuous playback |
 | [feat/flow-cue-point-crossfade](https://github.com/vitals5/server/tree/feat/flow-cue-point-crossfade) | Play by index at a protected source position, with a matching play log |
+| [feat/flow-transition](https://github.com/vitals5/server/tree/feat/flow-transition) | Explicit transitions without a player restart, stacked on the cue branch |
 | [feat/dj-transition-presets](https://github.com/vitals5/server/tree/feat/dj-transition-presets) | Fixed DJ transitions and standard fallback if FFmpeg rejects a preset |
 | [feat/flow-master-limiter](https://github.com/vitals5/server/tree/feat/flow-master-limiter) | Optional peak control at the transition and final continuous output |
 | [feat/smart-intro-skip](https://github.com/vitals5/server/tree/feat/smart-intro-skip) | Bounded lookahead and media-time offsets for incoming music tracks |
@@ -26,6 +27,15 @@ Crossfade**. Enable crossfade for blended transitions. An individual
 queue can override the global skip setting when DJ Mode is on. Enabling skip fades selects continuous playback when
 supported and leaves the saved playback method intact. Audio already
 buffered at the speaker can delay a skip by roughly 2–10 seconds.
+
+For a **Transition Now** button, use [`player_queues/flow_transition`](music_assistant/controllers/player_queues/README.md)
+with the source and target queue item IDs. Close the preview first. Only the
+`accepted` status schedules a mix. The request respects the DJ Mode switch,
+a live queue's skip setting and the requested cue. Different tracks on the
+same album can mix at this explicit boundary. Normal playback keeps its
+album rules. No stream reader, native buffer policy or transport seek changes
+are required. The player can still be ahead of the UI, and a slow provider
+can still deliver too little audio for a full overlap.
 
 - For native **Smart Crossfade** on skip, enable **Crossfade on skip**,
   select **Standard** as the DJ preset, turn adaptive selection off

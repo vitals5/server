@@ -276,8 +276,9 @@ async def test_master_bypasses_saved_dj_preferences(regular: CrossfadeMode) -> N
 
 
 @pytest.mark.parametrize("policy", ["smart", "club_bass_swap", "adaptive", "quick_cut", "echo_out"])
+@pytest.mark.parametrize("transition_only", [False, True])
 async def test_cue_point_disables_intro_skip(  # noqa: PLR0915 - full stream and clock assertions
-    monkeypatch: pytest.MonkeyPatch, policy: str
+    monkeypatch: pytest.MonkeyPatch, policy: str, *, transition_only: bool
 ) -> None:
     """Render the cue from B with native planning, DJ graphs, tempo matching and limiting."""
     audio, queue, mass, first, target = _dj_mode_setup(monkeypatch, manual=True)
@@ -302,6 +303,8 @@ async def test_cue_point_disables_intro_skip(  # noqa: PLR0915 - full stream and
     first.streamdetails.duration = first.duration = 180
     target.streamdetails.duration = target.duration = 180
     target.streamdetails.allow_seek = True
+    first.uri = first.streamdetails.uri
+    target.uri = target.streamdetails.uri
     a, b = track(), track(0.25)
     if policy == "adaptive":
         a.bpm = 126
@@ -333,7 +336,11 @@ async def test_cue_point_disables_intro_skip(  # noqa: PLR0915 - full stream and
     while sent < 64 * SAMPLE_SIZE:
         sent += len(await anext(stream))
     assert await StreamsController.trigger_flow_skip(
-        mass.streams, queue.queue_id, cast("Any", target), seek_position=31
+        mass.streams,
+        queue.queue_id,
+        cast("Any", target),
+        seek_position=31,
+        transition_only=transition_only,
     )
     output = b"".join([part async for part in stream])
     scanner.assert_not_called()

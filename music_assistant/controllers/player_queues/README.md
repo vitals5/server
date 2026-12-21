@@ -993,6 +993,20 @@ playback owner's queue controls the effective method for a group. Changing the t
 restarts a playing queue. Changing it globally leaves ongoing sessions running and applies the
 method at the next playback start. Disabling it restores the stored protocol preference.
 
+Clients that need a transition without a player restart can send
+`player_queues/flow_transition` with `queue_id`, `source_queue_item_id` (the audible
+item), `queue_item_id` (the target) and an optional `seek_position` in whole seconds.
+This explicit boundary can mix different tracks on one album. It leaves the automatic
+album policy and normal transport commands unchanged. Close any preview before sending
+the command so a limited provider can release its source slot.
+
+The result contains a single `status` field. Only `accepted` schedules a mix. Audio
+can still arrive late or fail after acceptance. For `already_buffered`, leave the
+existing transition alone. For `source_changed`, `busy` or `not_ready`, refresh playback
+state before offering a new transition. For `unavailable`, `invalid_cue` or
+`not_mixable`, ask the user to revise their selection. Clients should never retry
+with `play_index` when a mix is declined or this command is unavailable.
+
 Crossfade (switched per queue through `player_queues/crossfade`, with the global default as the
 fallback) and the audio overlay (`player_queues/overlay`) follow the playback method of the protocol
 the queue's player plays through (`get_playback_protocol`): crossfade needs a protocol that mixes
