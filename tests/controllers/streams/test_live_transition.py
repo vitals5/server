@@ -32,6 +32,9 @@ from tests.controllers.streams.transition_rig import (
     SAMPLE_SIZE,
     TEST_PCM_FORMAT,
     flow_queue_item,
+    install_flow_item_streams,
+    install_lossless_mixer,
+    reported_crossfade_modes,
     two_track_flow_audio,
 )
 
@@ -146,6 +149,19 @@ def test_classification_and_duration_helpers() -> None:
     realtime_track.streamdetails.is_realtime = True
     assert is_live_source(realtime_track.streamdetails, realtime_track.media_type)
     assert not is_endless_live_stream(realtime_track.streamdetails, realtime_track.media_type)
+    realtime_endless = flow_queue_item("rt2", "Realtime Endless", duration=0)
+    realtime_endless.streamdetails.media_type = MediaType.TRACK
+    realtime_endless.streamdetails.is_realtime = True
+    realtime_endless.streamdetails.duration = None
+    assert is_live_source(realtime_endless.streamdetails, realtime_endless.media_type)
+    assert is_endless_live_stream(realtime_endless.streamdetails, realtime_endless.media_type)
+    for bad_duration in (None, 0):
+        unknown_track = flow_queue_item("ut1", "Unknown Duration", duration=0)
+        unknown_track.streamdetails.media_type = MediaType.TRACK
+        unknown_track.streamdetails.is_realtime = False
+        unknown_track.streamdetails.duration = bad_duration
+        assert is_live_source(unknown_track.streamdetails, unknown_track.media_type)
+        assert not is_endless_live_stream(unknown_track.streamdetails, unknown_track.media_type)
     assert effective_live_duration(12.0, "standard") == 6.0
     assert effective_live_duration(12.0, "quick_cut") == 1.5
     assert effective_live_duration(4.0, "club_bass_swap") == 4.0
@@ -550,3 +566,46 @@ async def test_radio_to_track_intro_scan_integration(
     else:
         assert called_with == []
         assert extra_seek == 0.0
+
+
+async def test_unknown_duration_track_keeps_natural_flow_crossfade(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-realtime tracks missing duration still crossfade and record measured length."""
+    first = flow_queue_item("t1", "Track 1", duration=40)
+    second = flow_queue_item("t2", "Track 2", duration=40)
+    for item in (first, second):
+        item.duration = None
+        item.streamdetails.media_type = MediaType.TRACK
+        item.streamdetails.duration = None
+        item.streamdetails.is_realtime = False
+        item.streamdetails.buffer.eof = True
+
+    audio, queue, mass = two_track_flow_audio(
+        monkeypatch,
+        next_item=second,
+        load_next=[second, QueueEmpty],
+    )
+    _configure_live(mass, enabled=False)
+    mixer = install_lossless_mixer(monkeypatch, audio)
+    install_flow_item_streams(monkeypatch, audio, {"t1": 40, "t2": 40})
+
+    async for _chunk in audio.get_queue_flow_stream(
+        cast("Any", queue), cast("Any", first), TEST_PCM_FORMAT
+    ):
+        pass
+
+    assert len(mixer.mixes) == 1
+    assert mixer.build.await_count == 1
+    assert (
+        first.queue_item_id,
+        CrossfadeMode.STANDARD_CROSSFADE,
+    ) in reported_crossfade_modes(mass)
+    assert (
+        second.queue_item_id,
+        CrossfadeMode.STANDARD_CROSSFADE,
+    ) in reported_crossfade_modes(mass)
+    assert first.streamdetails.duration is not None
+    assert first.streamdetails.duration > 0
+    assert second.streamdetails.duration is not None
+    assert second.streamdetails.duration > 0
