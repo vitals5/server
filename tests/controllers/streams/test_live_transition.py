@@ -21,6 +21,7 @@ from music_assistant.controllers.streams.live_transition import (
     buffered_tail_handover,
     dual_stream_live_transition,
     effective_live_duration,
+    is_endless_live_stream,
     is_live_source,
     is_single_stream_only,
     live_transitions_enabled,
@@ -137,7 +138,14 @@ def test_classification_and_duration_helpers() -> None:
     track = flow_queue_item("t1", "Track 1", duration=180)
     track.streamdetails.media_type = MediaType.TRACK
     assert is_live_source(radio.streamdetails, radio.media_type)
+    assert is_endless_live_stream(radio.streamdetails, radio.media_type)
     assert not is_live_source(track.streamdetails, track.media_type)
+    assert not is_endless_live_stream(track.streamdetails, track.media_type)
+    realtime_track = flow_queue_item("rt1", "Realtime Track", duration=180)
+    realtime_track.streamdetails.media_type = MediaType.TRACK
+    realtime_track.streamdetails.is_realtime = True
+    assert is_live_source(realtime_track.streamdetails, realtime_track.media_type)
+    assert not is_endless_live_stream(realtime_track.streamdetails, realtime_track.media_type)
     assert effective_live_duration(12.0, "standard") == 6.0
     assert effective_live_duration(12.0, "quick_cut") == 1.5
     assert effective_live_duration(4.0, "club_bass_swap") == 4.0

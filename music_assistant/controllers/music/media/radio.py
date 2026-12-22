@@ -295,6 +295,36 @@ class RadioController(MediaControllerBase[Radio]):
                 await self.add_provider_mappings(db_radio.item_id, match)
                 cur_provider_domains.add(provider.domain)
 
+    async def get_live_preview_url(
+        self,
+        provider_instance_id_or_domain: str,
+        item_id: str,
+        duration: int = 600,
+    ) -> dict[str, Any]:
+        """
+        Return a short-lived URL for a server-hosted live AAC radio preview.
+
+        :param provider_instance_id_or_domain: Provider that holds the radio station.
+        :param item_id: Radio station identifier on that provider.
+        :param duration: Maximum seconds to stream, clamped to 10-600.
+        :raises InvalidDataError: Non-integer duration.
+        """
+        if type(duration) is not int:
+            raise InvalidDataError("Live preview duration must be an integer")
+        duration = min(600, max(10, duration))
+        await self.get_provider_item(item_id, provider_instance_id_or_domain)
+        return {
+            "url": self.mass.webserver.create_preview_url(
+                provider_instance_id_or_domain,
+                item_id,
+                start=0,
+                duration=duration,
+                media_type=MediaType.RADIO,
+            ),
+            "is_live": True,
+            "duration": duration,
+        }
+
     async def _assemble_versions(
         self, item_id: str, provider_instance_id_or_domain: str
     ) -> Listing[Radio]:
@@ -485,36 +515,6 @@ class RadioController(MediaControllerBase[Radio]):
             await self.set_favorite(
                 library_item.item_id, True, await self.mass.music.acting_user_ids()
             )
-
-    async def get_live_preview_url(
-        self,
-        provider_instance_id_or_domain: str,
-        item_id: str,
-        duration: int = 600,
-    ) -> dict[str, Any]:
-        """
-        Return a short-lived URL for a server-hosted live AAC radio preview.
-
-        :param provider_instance_id_or_domain: Provider that holds the radio station.
-        :param item_id: Radio station identifier on that provider.
-        :param duration: Maximum seconds to stream, clamped to 10-600.
-        :raises InvalidDataError: Non-integer duration.
-        """
-        if type(duration) is not int:
-            raise InvalidDataError("Live preview duration must be an integer")
-        duration = min(600, max(10, duration))
-        await self.get_provider_item(item_id, provider_instance_id_or_domain)
-        return {
-            "url": self.mass.webserver.create_preview_url(
-                provider_instance_id_or_domain,
-                item_id,
-                start=0,
-                duration=duration,
-                media_type=MediaType.RADIO,
-            ),
-            "is_live": True,
-            "duration": duration,
-        }
 
     async def _live_preview_command(
         self,
