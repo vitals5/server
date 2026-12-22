@@ -40,6 +40,10 @@
       "label": "Crossfade on skip",
       "description": "Automatically use Continuous stream (Flow Mode) on supported players. Smart Crossfade uses the music at the skip position when analysis and at least eight seconds of audio are available. Otherwise the standard fade applies. Player buffering can delay a skip by several seconds. The global setting applies at the next playback start unless the queue has its own setting."
     },
+    "dj_live_transitions": {
+      "label": "Live transitions for radio & realtime streams",
+      "description": "Allow smooth crossfades between internet radio, realtime streams, and music tracks in Flow Mode (without beat analysis or cue points)."
+    },
     "crossfade_duration": {
       "label": "Standard crossfade duration (seconds)",
       "description": "How long the standard crossfade overlaps the end of one track with the start of the next."

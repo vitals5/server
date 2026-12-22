@@ -32,6 +32,7 @@ from music_assistant_models.enums import (
 from music_assistant.constants import (
     CONF_CROSSFADE_MODE,
     CONF_CROSSFADE_ON_SKIP,
+    CONF_DJ_LIVE_TRANSITIONS,
     CONF_ENTRY_CROSSFADE_DURATION,
     CONF_PLAYER_QUEUES,
     CONF_VALUE_DISABLED,
@@ -462,6 +463,15 @@ def _crossfade_entries(mass: MusicAssistant, *, per_queue: bool) -> list[ConfigE
             requires_reload=per_queue,
         )
     )
+    if not per_queue:
+        entries.append(
+            ConfigEntry(
+                key=CONF_DJ_LIVE_TRANSITIONS,
+                type=ConfigEntryType.BOOLEAN,
+                default_value=False,
+                category=CATEGORY_CROSSFADE,
+            )
+        )
     return entries
 
 

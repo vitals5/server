@@ -42,7 +42,8 @@ class FlowLog(list[PlayLogEntry]):
         self.skip_event = asyncio.Event()
         self.target: QueueItem | None = None
         self.target_seek_position = 0
-        self.skip_duration = 0
+        self.skip_duration: float = 0.0
+        self.live_transition = False
         self.allow_cue_restart = True
         self.resolving_transition = False
         self.mixing_skip = False
@@ -53,16 +54,22 @@ class FlowLog(list[PlayLogEntry]):
     def request(
         self,
         target: QueueItem,
-        duration: int,
+        duration: float,
         seek_position: int = 0,
         *,
         allow_cue_restart: bool = True,
+        live_transition: bool = False,
     ) -> None:
         """Replace an unconsumed request without starting a second producer."""
         self.skip_duration = duration
         self.allow_cue_restart = allow_cue_restart
+        self.live_transition = live_transition
         self.target, self.target_seek_position = target, seek_position
         self.skip_event.set()
+
+    def cancel_request(self) -> None:
+        """Clear a pending or failed live request without stopping the producer."""
+        self._clear_request()
 
     def take_target(self) -> tuple[QueueItem | None, int]:
         """Commit to the incoming track. Further requests apply to its own tail."""
@@ -109,5 +116,6 @@ class FlowLog(list[PlayLogEntry]):
         """Discard the whole pending request, including its source offset."""
         self.target = None
         self.target_seek_position = 0
+        self.live_transition = False
         self.skip_event.clear()
         self.mixing_skip = False
