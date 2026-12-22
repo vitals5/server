@@ -143,6 +143,7 @@ from music_assistant.controllers.streams.live_transition import (
     LiveTransitionOutcome,
     buffered_tail_handover,
     dual_stream_live_transition,
+    is_endless_live_stream,
     is_live_source,
     live_transitions_enabled,
     requires_single_stream_handover,
@@ -2757,7 +2758,7 @@ class StreamsAudio:
                     adopted_entry = None
                     adopted_bytes = 0
                     assert queue_track.streamdetails is not None
-                    is_live_track = is_live_source(
+                    is_live_track = is_endless_live_stream(
                         queue_track.streamdetails, queue_track.media_type
                     )
                     if is_live_track:
@@ -2844,7 +2845,7 @@ class StreamsAudio:
                             queue.display_name,
                         )
                         continue
-                    is_live_track = is_live_source(
+                    is_live_track = is_endless_live_stream(
                         queue_track.streamdetails, queue_track.media_type
                     )
                     if is_live_track:
@@ -3682,51 +3683,6 @@ class StreamsAudio:
             # inform the queue controller that all audio data has been generated
             # so it can handle the case where new items were added after the flow stream ended
             self.mass.player_queues.queue_buffer_completed(queue.queue_id, queue_exhausted)
-
-    async def _open_live_transition_target(
-        self,
-        live_target: QueueItem,
-        *,
-        target_is_live: bool,
-        live_cue: int,
-        target_speed: float,
-        pcm_format: AudioFormat,
-        flow_session_id: str,
-    ) -> tuple[AsyncGenerator[bytes], float]:
-        """Open the incoming stream for a live transition (radio or regular track)."""
-        assert live_target.streamdetails is not None
-        if target_is_live:
-            live_target.streamdetails.seek_position = 0
-            self.mark_new_playback(live_target)
-            stream_b = self.get_queue_item_stream(
-                live_target,
-                pcm_format=pcm_format,
-                seek_position=0,
-                playback_speed=1.0,
-                raise_on_error=False,
-                session_id=flow_session_id,
-            )
-            return stream_b, 0.0
-        live_target.streamdetails.seek_position = live_cue
-        self.mark_new_playback(live_target)
-        prepared_b = await self.get_audio_buffer(
-            live_target,
-            seek_position_ms=live_cue * 1000,
-            reason="live_transition",
-        )
-        if prepared_b is None:
-            raise AudioError(f"Cannot prepare live transition target {live_target.name}")
-        stream_b = self.get_queue_item_stream(
-            live_target,
-            pcm_format=pcm_format,
-            seek_position=live_cue,
-            exact_seek=bool(live_cue),
-            playback_speed=target_speed,
-            raise_on_error=False,
-            session_id=flow_session_id,
-            prepared_buffer=prepared_b,
-        )
-        return stream_b, 0.0
 
     async def get_overlay_mixed_stream(
         self,
@@ -6177,6 +6133,51 @@ class StreamsAudio:
             )
             return True
         return False
+
+    async def _open_live_transition_target(
+        self,
+        live_target: QueueItem,
+        *,
+        target_is_live: bool,
+        live_cue: int,
+        target_speed: float,
+        pcm_format: AudioFormat,
+        flow_session_id: str,
+    ) -> tuple[AsyncGenerator[bytes], float]:
+        """Open the incoming stream for a live transition (radio or regular track)."""
+        assert live_target.streamdetails is not None
+        if target_is_live:
+            live_target.streamdetails.seek_position = 0
+            self.mark_new_playback(live_target)
+            stream_b = self.get_queue_item_stream(
+                live_target,
+                pcm_format=pcm_format,
+                seek_position=0,
+                playback_speed=1.0,
+                raise_on_error=False,
+                session_id=flow_session_id,
+            )
+            return stream_b, 0.0
+        live_target.streamdetails.seek_position = live_cue
+        self.mark_new_playback(live_target)
+        prepared_b = await self.get_audio_buffer(
+            live_target,
+            seek_position_ms=live_cue * 1000,
+            reason="live_transition",
+        )
+        if prepared_b is None:
+            raise AudioError(f"Cannot prepare live transition target {live_target.name}")
+        stream_b = self.get_queue_item_stream(
+            live_target,
+            pcm_format=pcm_format,
+            seek_position=live_cue,
+            exact_seek=bool(live_cue),
+            playback_speed=target_speed,
+            raise_on_error=False,
+            session_id=flow_session_id,
+            prepared_buffer=prepared_b,
+        )
+        return stream_b, 0.0
 
     async def _resolve_overlay_input(
         self, queue: PlayerQueue

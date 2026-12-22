@@ -2725,6 +2725,29 @@ class PlayerQueuesController(
                 item.queue_id, item.queue_item_id, position, fade_in=False, allow_flow_skip=False
             )
 
+    def restore_failed_live_transition(
+        self, queue_id: str, active_item: QueueItem, log: FlowLog
+    ) -> None:
+        """Restore the queue pointer to Source A when a live target fails to open."""
+        data = self.queue_data_or_none(queue_id)
+        if (
+            data is None
+            or data.session_id != log.session_id
+            or data.flow_mode_stream_log is not log
+        ):
+            return
+        index = self.index_by_id(queue_id, active_item.queue_item_id)
+        if index is None:
+            return
+        seek_pos = (
+            int(active_item.streamdetails.seek_position)
+            if active_item.streamdetails is not None
+            else 0
+        )
+        self._make_start_item_current(queue_id, data, index, active_item, seek_pos)
+        data.queue.next_item = self.get_next_item(queue_id, index)
+        self.signal_update(queue_id)
+
     def crossfade_available(self, queue_id: str) -> bool:
         """Return whether the effective playback method allows enabling crossfade."""
         return self._refused_playback_protocol(queue_id, _can_crossfade) is None
@@ -3755,29 +3778,6 @@ class PlayerQueuesController(
         queue_id = data.queue.queue_id
         self.mass.cancel_task(f"prepare_next_audio_buffer_{queue_id}")
         self._make_start_item_current(queue_id, data, index, item, seek_position)
-        data.queue.next_item = self.get_next_item(queue_id, index)
-        self.signal_update(queue_id)
-
-    def restore_failed_live_transition(
-        self, queue_id: str, active_item: QueueItem, log: FlowLog
-    ) -> None:
-        """Restore the queue pointer to Source A when a live target fails to open."""
-        data = self.queue_data_or_none(queue_id)
-        if (
-            data is None
-            or data.session_id != log.session_id
-            or data.flow_mode_stream_log is not log
-        ):
-            return
-        index = self.index_by_id(queue_id, active_item.queue_item_id)
-        if index is None:
-            return
-        seek_pos = (
-            int(active_item.streamdetails.seek_position)
-            if active_item.streamdetails is not None
-            else 0
-        )
-        self._make_start_item_current(queue_id, data, index, active_item, seek_pos)
         data.queue.next_item = self.get_next_item(queue_id, index)
         self.signal_update(queue_id)
 
