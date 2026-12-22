@@ -128,7 +128,7 @@ ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 
 # tini as PID 1 reaps orphaned subprocesses; -s keeps that working under docker --init.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends tini \
+    && apt-get install -y --no-install-recommends tini git jq \
     && rm -rf /var/lib/apt/lists/*
 
 # copy the already built /app dir
@@ -160,14 +160,13 @@ EXPOSE 8095
 
 WORKDIR $VIRTUAL_ENV
 
-# Entrypoint script that enables jemalloc for the main process only.
+# Entrypoint script that optionally fetches provider_repo entries from HA add-on options
+# and enables jemalloc for the main process only.
 # MALLOC_CONF enables jemalloc's background thread so freed pages are returned to
 # the OS while the process is idle; without it an idle server holds onto the peak
 # RSS reached during startup (db migration, provider setup, metadata, image decode).
-RUN printf '#!/bin/sh\n\
-for path in /usr/lib/*/libjemalloc.so.2; do\n\
-    [ -f "$path" ] && export LD_PRELOAD="$path" MALLOC_CONF="background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000" && break\n\
-done\n\
-exec mass "$@"\n' > /usr/local/bin/entrypoint.sh && chmod +x /usr/local/bin/entrypoint.sh
+COPY scripts/dev-image/repo_ref.sh /app/dev-image/repo_ref.sh
+COPY scripts/ha-addon-entrypoint.sh /usr/local/bin/entrypoint.sh
+RUN chmod +x /usr/local/bin/entrypoint.sh
 
 ENTRYPOINT ["/usr/bin/tini", "-s", "--", "/usr/local/bin/entrypoint.sh", "--data-dir", "/data", "--cache-dir", "/data/.cache"]
