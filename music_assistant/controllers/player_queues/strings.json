@@ -64,6 +64,10 @@
       "label": "Match tempo during bass swaps",
       "description": "Adjust the incoming tempo by up to 6% during the overlap when the two tempos are close."
     },
+    "dj_live_transitions": {
+      "label": "Live transitions for radio & realtime streams",
+      "description": "Allow smooth crossfades between internet radio, realtime streams, and music tracks in Flow Mode (without beat analysis or cue points)."
+    },
     "crossfade_duration": {
       "label": "Crossfade duration (seconds)",
       "description": "Sets the overlap for standard crossfade and DJ presets. Club bass swap brings in the new mids and highs over the full duration and hands the bass over on a downbeat when available. Quick cut is capped at 1.5 seconds. Smart crossfade chooses its own timing."

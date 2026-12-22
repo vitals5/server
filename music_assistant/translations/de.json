@@ -1394,6 +1394,8 @@
   "core.player_queues.config_entries.dj_adaptive_transitions.description": "Wählt anhand der von Smart Fades ermittelten Tempi Bass-Swap, Echo-Out oder Quick-Cut. Fehlt ein Tempo, gilt das eingestellte Übergangs-Preset.",
   "core.player_queues.config_entries.dj_bpm_sync.label": "Tempo beim Bass-Swap angleichen",
   "core.player_queues.config_entries.dj_bpm_sync.description": "Passt bei ähnlichem Tempo den eingehenden Titel während der Überblendung um bis zu 6 % an.",
+  "core.player_queues.config_entries.dj_live_transitions.description": "Erlaubt weiches Überblenden zwischen Internetradio, Echtzeit-Streams und Musiktiteln im Flow Mode (ohne Beat-Analyse oder Cue-Points).",
+  "core.player_queues.config_entries.dj_live_transitions.label": "Live-Übergänge für Radio & Echtzeit-Streams",
   "core.player_queues.config_entries.crossfade_duration.description": "Bestimmt die Überblenddauer für Standard-Crossfade und DJ-Presets. Club Bass-Swap mischt Mitten und Höhen über die volle Dauer und übergibt den Bass möglichst zum Taktanfang. Quick-Cut ist auf 1,5 Sekunden begrenzt. Smart Crossfade wählt die Dauer selbst.",
   "core.player_queues.config_entries.crossfade_duration.label": "Crossfade-Dauer (Sekunden)",
   "core.player_queues.config_entries.dj_outro_trim_mode.label": "Leise Outros früher überblenden",

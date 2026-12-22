@@ -37,7 +37,7 @@ from music_assistant_models.config_entries import (
     ConfigValueOption,
     ConfigValueType,
 )
-from music_assistant_models.enums import ConfigEntryType, EventType
+from music_assistant_models.enums import ConfigEntryType, EventType, MediaType
 from music_assistant_models.errors import (
     AudioError,
     AuthenticationFailed,
@@ -253,8 +253,8 @@ class WebserverController(CoreController):
         self._setup_lock = asyncio.Lock()
         self._setup_deadline = time.monotonic() + SETUP_WINDOW_MINUTES * 60
         # Preview tokens keyed on the token in the URL, value is
-        # (provider instance id or domain, item id, start, duration, monotonic expiry).
-        self._preview_tokens: dict[str, tuple[str, str, int, int, float]] = {}
+        # (provider instance id or domain, item id, start, duration, media_type, monotonic expiry).
+        self._preview_tokens: dict[str, tuple[str, str, int, int, MediaType, float]] = {}
 
     @property
     def base_url(self) -> str:
@@ -792,7 +792,12 @@ class WebserverController(CoreController):
                 client.bind_sendspin_player(forwarded.player_id)
 
     def create_preview_url(
-        self, provider_instance_id_or_domain: str, item_id: str, start: int = 0, duration: int = 30
+        self,
+        provider_instance_id_or_domain: str,
+        item_id: str,
+        start: int = 0,
+        duration: int = 30,
+        media_type: MediaType = MediaType.TRACK,
     ) -> str:
         """
         Return a short-lived path on this server that serves a preview clip of the given item.
@@ -805,6 +810,7 @@ class WebserverController(CoreController):
         :param item_id: Id of the item on that provider.
         :param start: Start of the authorized window in seconds.
         :param duration: Length of the authorized window in seconds.
+        :param media_type: Media type of the previewed item.
         """
         now = time.monotonic()
         # minting is the only regular traffic on this store, so it is where expired
@@ -823,6 +829,7 @@ class WebserverController(CoreController):
             item_id,
             start,
             duration,
+            media_type,
             now + PREVIEW_TOKEN_TTL,
         )
         return f"/preview?token={token}"
@@ -831,9 +838,9 @@ class WebserverController(CoreController):
         """Serve short preview sample."""
         if not (preview := self._resolve_preview_token(request.query.get("token", ""))):
             raise web.HTTPNotFound(reason="Unknown or expired preview token")
-        provider, item_id, start, duration = preview
+        provider, item_id, start, duration, media_type = preview
         preview_stream = self.mass.streams.get_preview_stream(
-            provider, item_id, start=start, duration=duration
+            provider, item_id, media_type=media_type, start=start, duration=duration
         )
         async with aclosing(preview_stream):
             with _watch_preview_connection(request):
@@ -845,14 +852,15 @@ class WebserverController(CoreController):
                     return web.Response(status=_error_status(err), text="Preview unavailable")
                 if not first:
                     raise web.HTTPBadGateway(reason="Preview source returned no audio")
-                resp = web.StreamResponse(
-                    headers={
-                        "Content-Type": "audio/aac",
-                        "X-Preview-Start": str(start),
-                        "X-Preview-Duration": str(duration),
-                        "Cache-Control": "no-store",
-                    }
-                )
+                headers = {
+                    "Content-Type": "audio/aac",
+                    "X-Preview-Start": str(start),
+                    "X-Preview-Duration": str(duration),
+                    "Cache-Control": "no-store",
+                }
+                if media_type == MediaType.RADIO:
+                    headers["X-Preview-Live"] = "1"
+                resp = web.StreamResponse(headers=headers)
                 await resp.prepare(request)
                 await resp.write(first)
                 async for chunk in preview_stream:
@@ -1754,15 +1762,15 @@ class WebserverController(CoreController):
         """Return whether the first-time setup still accepts the first admin."""
         return time.monotonic() < self._setup_deadline
 
-    def _resolve_preview_token(self, token: str) -> tuple[str, str, int, int] | None:
+    def _resolve_preview_token(self, token: str) -> tuple[str, str, int, int, MediaType] | None:
         """Return the authorized source and window, or None for an invalid preview token."""
         if not token or not (entry := self._preview_tokens.get(token)):
             return None
-        provider_instance_id_or_domain, item_id, start, duration, expires = entry
+        provider_instance_id_or_domain, item_id, start, duration, media_type, expires = entry
         if time.monotonic() >= expires:
             del self._preview_tokens[token]
             return None
-        return provider_instance_id_or_domain, item_id, start, duration
+        return provider_instance_id_or_domain, item_id, start, duration, media_type
 
     def _disconnect_websockets(
         self, predicate: Callable[[WebsocketClientHandler], bool], reason: str

@@ -147,6 +147,12 @@ from music_assistant.controllers.streams.live_hls_stream import (
     LiveHlsStream,
 )
 from music_assistant.controllers.streams.live_sources import AudioSourceStream, LiveSources
+from music_assistant.controllers.streams.live_transition import (
+    effective_live_duration,
+    is_live_source,
+    live_transition_eligible,
+    live_transitions_enabled,
+)
 from music_assistant.controllers.streams.mixed_track import SMART_FADE_STRETCH, MixedTrack
 from music_assistant.controllers.streams.queue_stream_requests import (
     REQUEST_QUEUE_ITEM_ID,
@@ -530,6 +536,31 @@ class StreamsController(CoreController):
             or mode == CrossfadeMode.DISABLED
         ):
             return False
+        if is_live_source(current.streamdetails, current.media_type) or is_live_source(
+            next_item.streamdetails, next_item.media_type
+        ):
+            if not live_transitions_enabled(self.mass):
+                return False
+            if (
+                mode not in (CrossfadeMode.STANDARD_CROSSFADE, CrossfadeMode.SMART_CROSSFADE)
+                or current.queue_item_id == next_item.queue_item_id
+                or (transition_only and current.uri == next_item.uri)
+                or not live_transition_eligible(current, next_item, queue_id)
+            ):
+                return False
+            if seek_position and (
+                is_live_source(next_item.streamdetails, next_item.media_type)
+                or not cue_allowed(next_item, seek_position)
+            ):
+                return False
+            log.request(
+                next_item,
+                effective_live_duration(duration, transition_preset(self.mass)),
+                seek_position,
+                allow_cue_restart=not transition_only,
+                live_transition=True,
+            )
+            return True
         if transition_only:
             # The user selected this boundary explicitly. Both inputs use the same flow
             # format, so the automatic gapless-album policy does not apply here.
@@ -578,9 +609,11 @@ class StreamsController(CoreController):
         :param queue: The queue that plays.
         :param start_queue_item: The item the flow stream starts with.
         """
+        allow_radio = live_transitions_enabled(self.mass)
         crossfade_mode = (
             self.get_crossfade_mode(queue)
             if start_queue_item.media_type == MediaType.TRACK
+            or (allow_radio and start_queue_item.media_type == MediaType.RADIO)
             else CrossfadeMode.DISABLED
         )
         # a declared tail overlap is mixed like a crossfade, and a queue a plugin has the
@@ -870,7 +903,11 @@ class StreamsController(CoreController):
             return media.uri
         # Determine flow_mode from the playback method setting of the protocol that plays it.
         # This is done here (just-in-time) because the player's protocol determines this
-        flow_mode = _plays_as_flow(protocol_player, media.media_type)
+        flow_mode = _plays_as_flow(
+            protocol_player,
+            media.media_type,
+            allow_radio=live_transitions_enabled(self.mass),
+        )
         if protocol_player is not None:
             # the flow stream is not the stream of the item it starts with. A position-based
             # url plays whatever the queue holds there once it is fetched, so it is not tied
@@ -1379,7 +1416,11 @@ class StreamsController(CoreController):
             protocol_player = (
                 self.mass.players.get_output_protocol(player_id) if player_id else None
             )
-            if _plays_as_flow(protocol_player, media.media_type):
+            if _plays_as_flow(
+                protocol_player,
+                media.media_type,
+                allow_radio=live_transitions_enabled(self.mass),
+            ):
                 return self._queue_flow_pcm(
                     media.source_id, media.queue_item_id, media.queue_session_id, pcm_format
                 )
@@ -1436,6 +1477,10 @@ class StreamsController(CoreController):
         """
         if start < 0 or duration <= 0:
             raise InvalidDataError("Invalid preview window")
+        if media_type == MediaType.RADIO:
+            if start != 0:
+                raise InvalidDataError("Live radio preview does not support seeking")
+            duration = min(600, duration)
         if not (music_prov := self.mass.get_provider(provider_instance_id_or_domain)):
             raise ProviderUnavailableError
         if music_prov.type != ProviderType.MUSIC:
@@ -4067,21 +4112,27 @@ def _item_mix_mode(crossfade_mode: CrossfadeMode, fade_in_pending: bool) -> Cros
     return None
 
 
-def _plays_as_flow(protocol_player: PlayerProtocol | None, media_type: MediaType) -> bool:
+def _plays_as_flow(
+    protocol_player: PlayerProtocol | None,
+    media_type: MediaType,
+    *,
+    allow_radio: bool = False,
+) -> bool:
     """
     Return whether a queue plays as one continuous (flow) stream rather than one per item.
 
-    The playback method setting of the protocol decides; a radio station or a live source
-    never plays in flow mode.
+    The playback method setting of the protocol decides; a live audio source never plays in
+    flow mode, and a radio station only does when live transitions are enabled.
 
     :param protocol_player: The protocol that plays the queue, None when none is known.
     :param media_type: The media type of what starts to play.
+    :param allow_radio: Whether internet radio may start inside a flow stream.
     """
     return (
         protocol_player is not None
         and protocol_player.flow_mode
-        # flow_mode for live/infinite streams is pointless
-        and media_type not in (MediaType.RADIO, MediaType.AUDIO_SOURCE)
+        and media_type != MediaType.AUDIO_SOURCE
+        and (allow_radio or media_type != MediaType.RADIO)
     )
 
 

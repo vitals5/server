@@ -25,6 +25,7 @@ from music_assistant.constants import (
     CONF_DJ_BPM_SYNC,
     CONF_DJ_INTRO_SKIP_MAX_SECONDS,
     CONF_DJ_INTRO_SKIP_MODE,
+    CONF_DJ_LIVE_TRANSITIONS,
     CONF_DJ_MODE_ENABLED,
     CONF_DJ_OUTRO_TRIM_MODE,
     CONF_DJ_TRANSITION_PRESET,
@@ -437,6 +438,7 @@ def test_dj_mode_groups_only_global_dj_controls() -> None:
         CONF_DJ_INTRO_SKIP_MODE,
         CONF_DJ_INTRO_SKIP_MAX_SECONDS,
         CONF_DJ_OUTRO_TRIM_MODE,
+        CONF_DJ_LIVE_TRANSITIONS,
         CONF_FLOW_MASTER_LIMITER,
     }
     assert {k for k, entry in by_key.items() if entry.category == CATEGORY_DJ_MODE} == keys | {

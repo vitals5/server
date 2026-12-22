@@ -128,6 +128,7 @@ from music_assistant.controllers.players.constants import SwitchedOffAction
 from music_assistant.controllers.streams.constants import get_standard_crossfade_duration
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
 from music_assistant.controllers.streams.flow_skip import FlowLog, cue_allowed
+from music_assistant.controllers.streams.live_transition import live_transitions_enabled
 from music_assistant.controllers.webserver.helpers.auth_middleware import (
     get_current_user,
     has_player_access,
@@ -2680,7 +2681,9 @@ class PlayerQueuesController(
         if reason := self._transition_blocker(data, log, source_item_id, queue_item_id):
             return {"status": reason}
         item = self.get_item(queue_id, queue_item_id)
-        if item is None or item.media_type != MediaType.TRACK or not item.available:
+        allow_radio = live_transitions_enabled(self.mass)
+        allowed_types = (MediaType.TRACK, MediaType.RADIO) if allow_radio else (MediaType.TRACK,)
+        if item is None or item.media_type not in allowed_types or not item.available:
             return {"status": "unavailable"}
         if seek_position < 0:
             return {"status": "invalid_cue"}
@@ -2699,7 +2702,9 @@ class PlayerQueuesController(
         index = self.index_by_id(queue_id, queue_item_id)
         if index is None or data.items[index] is not item or not item.available:
             return {"status": "unavailable"}
-        if seek_position and not cue_allowed(item, seek_position):
+        if seek_position and (
+            item.media_type == MediaType.RADIO or not cue_allowed(item, seek_position)
+        ):
             return {"status": "invalid_cue"}
         if not await self.mass.streams.trigger_flow_skip(
             queue_id, item, seek_position=seek_position, transition_only=True
@@ -3729,7 +3734,9 @@ class PlayerQueuesController(
         if not self._can_skip_in_flow(queue):
             return False
         item = self.get_item(queue_id, index)
-        if item is None or item.media_type != MediaType.TRACK or not item.available:
+        allow_radio = live_transitions_enabled(self.mass)
+        allowed_types = (MediaType.TRACK, MediaType.RADIO) if allow_radio else (MediaType.TRACK,)
+        if item is None or item.media_type not in allowed_types or not item.available:
             return False
         # Revalidate cached provider URLs and playback access on a jump back.
         # Resolving the item currently being read would change its live seek offset.
@@ -3754,6 +3761,29 @@ class PlayerQueuesController(
         queue_id = data.queue.queue_id
         self.mass.cancel_task(f"prepare_next_audio_buffer_{queue_id}")
         self._make_start_item_current(queue_id, data, index, item, seek_position)
+        data.queue.next_item = self.get_next_item(queue_id, index)
+        self.signal_update(queue_id)
+
+    def restore_failed_live_transition(
+        self, queue_id: str, active_item: QueueItem, log: FlowLog
+    ) -> None:
+        """Restore the queue pointer to Source A when a live target fails to open."""
+        data = self.queue_data_or_none(queue_id)
+        if (
+            data is None
+            or data.session_id != log.session_id
+            or data.flow_mode_stream_log is not log
+        ):
+            return
+        index = self.index_by_id(queue_id, active_item.queue_item_id)
+        if index is None:
+            return
+        seek_pos = (
+            int(active_item.streamdetails.seek_position)
+            if active_item.streamdetails is not None
+            else 0
+        )
+        self._make_start_item_current(queue_id, data, index, active_item, seek_pos)
         data.queue.next_item = self.get_next_item(queue_id, index)
         self.signal_update(queue_id)
 

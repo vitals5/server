@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+from music_assistant_models.enums import MediaType
 from music_assistant_models.errors import InvalidDataError, MediaNotFoundError
 
 from music_assistant.controllers.webserver.controller import (
@@ -63,8 +64,20 @@ def test_each_mint_is_a_fresh_token(webserver: WebserverController) -> None:
     first = webserver.create_preview_url("spotify--abc", "track123").split("token=")[1]
     second = webserver.create_preview_url("spotify--abc", "track456").split("token=")[1]
     assert first != second
-    assert webserver._resolve_preview_token(first) == ("spotify--abc", "track123", 0, 30)
-    assert webserver._resolve_preview_token(second) == ("spotify--abc", "track456", 0, 30)
+    assert webserver._resolve_preview_token(first) == (
+        "spotify--abc",
+        "track123",
+        0,
+        30,
+        MediaType.TRACK,
+    )
+    assert webserver._resolve_preview_token(second) == (
+        "spotify--abc",
+        "track456",
+        0,
+        30,
+        MediaType.TRACK,
+    )
 
 
 def test_store_is_capped(webserver: WebserverController) -> None:
@@ -84,14 +97,26 @@ def test_sweep_keeps_tokens_that_are_still_valid(
     clock[0] += 2
     webserver.create_preview_url("spotify--abc", "newest")
     assert stale not in webserver._preview_tokens
-    assert webserver._resolve_preview_token(live) == ("spotify--abc", "new", 0, 30)
+    assert webserver._resolve_preview_token(live) == (
+        "spotify--abc",
+        "new",
+        0,
+        30,
+        MediaType.TRACK,
+    )
 
 
 def test_token_resolves_to_the_item_it_was_minted_for(webserver: WebserverController) -> None:
     """A freshly minted token grants exactly the provider and item it was created with."""
     url = webserver.create_preview_url("spotify--abc", "track123")
     token = url.split("token=")[1]
-    assert webserver._resolve_preview_token(token) == ("spotify--abc", "track123", 0, 30)
+    assert webserver._resolve_preview_token(token) == (
+        "spotify--abc",
+        "track123",
+        0,
+        30,
+        MediaType.TRACK,
+    )
 
 
 def test_token_stays_valid_for_repeated_requests(webserver: WebserverController) -> None:
@@ -158,7 +183,9 @@ async def test_serve_preview_stream_serves_the_item_the_token_was_minted_for(
         MagicMock(return_value=response),
     ):
         await webserver.serve_preview_stream(request)
-    get_preview_stream.assert_called_once_with("spotify--abc", "track123", start=0, duration=30)
+    get_preview_stream.assert_called_once_with(
+        "spotify--abc", "track123", media_type=MediaType.TRACK, start=0, duration=30
+    )
     response.write.assert_awaited_once_with(b"audio")
 
 
@@ -185,7 +212,9 @@ async def test_window_is_bound_to_preview_token(
         assert response.headers["X-Preview-Start"] == "78"
         assert response.headers["X-Preview-Duration"] == "12"
         assert await response.read() == b"firstlast"
-    stream.assert_called_once_with("source", "id", start=78, duration=12)
+    stream.assert_called_once_with(
+        "source", "id", media_type=MediaType.TRACK, start=78, duration=12
+    )
 
 
 async def test_expired_preview_http(webserver: WebserverController, clock: list[float]) -> None:
@@ -262,3 +291,45 @@ async def test_preview_disconnect_closes_stalled_source(
             assert await response.content.readexactly(5) == b"first"
             response.close()
         await closed.wait()
+
+
+async def test_live_radio_preview_sets_live_header_and_disconnects(
+    webserver: WebserverController, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Radio preview tokens emit X-Preview-Live: 1 without length/range headers and close cleanly."""
+    closed = asyncio.Event()
+
+    async def radio_clip() -> AsyncGenerator[bytes]:
+        try:
+            yield b"radio-aac-1"
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    stream = MagicMock(return_value=radio_clip())
+    monkeypatch.setattr(webserver.mass.streams, "get_preview_stream", stream)
+    url = webserver.create_preview_url(
+        "radiobrowser--1", "station-1", start=0, duration=300, media_type=MediaType.RADIO
+    )
+    token = url.split("token=")[1]
+    assert webserver._resolve_preview_token(token) == (
+        "radiobrowser--1",
+        "station-1",
+        0,
+        300,
+        MediaType.RADIO,
+    )
+    app = web.Application()
+    app.router.add_get("/preview", webserver.serve_preview_stream)
+    async with TestClient(TestServer(app)) as client, asyncio.timeout(5):
+        async with client.get(url) as response:
+            assert response.status == 200
+            assert response.headers["Content-Type"] == "audio/aac"
+            assert response.headers["X-Preview-Live"] == "1"
+            assert "Content-Length" not in response.headers
+            assert "Accept-Ranges" not in response.headers
+            assert await response.content.readexactly(11) == b"radio-aac-1"
+        await closed.wait()
+    stream.assert_called_once_with(
+        "radiobrowser--1", "station-1", media_type=MediaType.RADIO, start=0, duration=300
+    )

@@ -993,6 +993,8 @@
   "core.player_queues.config_entries.crossfade_mode.options.standard_crossfade": "Standard crossfade",
   "core.player_queues.config_entries.crossfade_on_skip.description": "Automatically use Continuous stream (Flow Mode) on supported players. Smart Crossfade uses the music at the skip position when analysis and at least eight seconds of audio are available. Otherwise the standard fade applies. Player buffering can delay a skip by several seconds. The global setting applies at the next playback start unless the queue has its own setting.",
   "core.player_queues.config_entries.crossfade_on_skip.label": "Crossfade on skip",
+  "core.player_queues.config_entries.dj_live_transitions.description": "Allow smooth crossfades between internet radio, realtime streams, and music tracks in Flow Mode (without beat analysis or cue points).",
+  "core.player_queues.config_entries.dj_live_transitions.label": "Live transitions for radio & realtime streams",
   "core.player_queues.config_entries.default_enqueue_option_album.label": "Pressing play on an album",
   "core.player_queues.config_entries.default_enqueue_option_album.options.play": "Keep the queue",
   "core.player_queues.config_entries.default_enqueue_option_album.options.replace": "Replace the queue",

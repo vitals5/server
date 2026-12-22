@@ -140,6 +140,16 @@ from music_assistant.controllers.streams.item_gain import (
     ItemGains,
     corrected_gain,
 )
+from music_assistant.controllers.streams.live_transition import (
+    LiveTransitionOptions,
+    LiveTransitionOutcome,
+    buffered_tail_handover,
+    dual_stream_live_transition,
+    is_live_source,
+    live_transitions_enabled,
+    prepend_bytes,
+    requires_single_stream_handover,
+)
 from music_assistant.controllers.streams.ogg_handler import get_chained_ogg_stream
 from music_assistant.controllers.streams.outro import outro_cut_position, outro_detector
 from music_assistant.controllers.streams.radio import RadioStreams
@@ -2689,7 +2699,10 @@ class StreamsAudio:
             # this can happen in some (edge case) race conditions
             return
         pcm_sample_size = pcm_format.pcm_sample_size
-        if start_queue_item.media_type != MediaType.TRACK:
+        allow_radio_flow = live_transitions_enabled(self.mass)
+        if start_queue_item.media_type != MediaType.TRACK and not (
+            allow_radio_flow and start_queue_item.media_type == MediaType.RADIO
+        ):
             # no crossfade on non-tracks
             crossfade_mode = CrossfadeMode.DISABLED
             standard_crossfade_duration = 0
@@ -2713,6 +2726,10 @@ class StreamsAudio:
             return pq_data.session_id != flow_session_id
 
         queue_exhausted = False
+        adopted_item: QueueItem | None = None
+        adopted_stream: AsyncGenerator[bytes] | None = None
+        adopted_entry: PlayLogEntry | None = None
+        adopted_bytes = 0
         incoming_prefetcher = _IncomingFadePrefetcher(self, pcm_format, flow_session_id)
         # this stream's claim on the track it selected, which no other stream can take away
         flow_claim = ItemClaim(f"flow stream of {queue.display_name}", flow_session_id)
@@ -2734,295 +2751,448 @@ class StreamsAudio:
                 # the queue or reporting it completed
                 if _consumer_left():
                     return
-                # get (next) queue item to stream
-                manual_target, cue_position = flow_log.take_target()
-                if manual_target is not None:
-                    queue_track = manual_target
-                elif queue_track is None:
-                    queue_track = start_queue_item
-                else:
-                    try:
-                        queue_track = await self.mass.player_queues.load_next_queue_item(
-                            queue.queue_id, queue_track.queue_item_id
+                manual_target: QueueItem | None = None
+                cue_position = 0
+                frame_size = pcm_frame_size(pcm_format)
+                existing_play_log_entry: PlayLogEntry | None = None
+                bytes_written = 0
+                crossfade_buffer = bytearray()
+                first_chunk_received = False
+                source_buffer: AudioBuffer | None = None
+                holding_back = False
+                outro_end: int | None = None
+                detector = None
+                adopted = (
+                    adopted_item is not None
+                    and adopted_stream is not None
+                    and adopted_entry is not None
+                )
+                if adopted:
+                    assert adopted_item is not None
+                    assert adopted_stream is not None
+                    assert adopted_entry is not None
+                    queue_track = adopted_item
+                    item_stream = adopted_stream
+                    existing_play_log_entry = adopted_entry
+                    bytes_written = adopted_bytes
+                    adopted_item = None
+                    adopted_stream = None
+                    adopted_entry = None
+                    adopted_bytes = 0
+                    assert queue_track.streamdetails is not None
+                    is_live_track = is_live_source(
+                        queue_track.streamdetails, queue_track.media_type
+                    )
+                    if is_live_track:
+                        queue_track.streamdetails.queue_id = queue.queue_id
+                    track_playback_speed = cast(
+                        "float", queue_track.extra_attributes.get("playback_speed", 1.0)
+                    )
+                    allow_radio_flow = live_transitions_enabled(self.mass)
+                    if queue_track.media_type != MediaType.TRACK and not (
+                        allow_radio_flow and queue_track.media_type == MediaType.RADIO
+                    ):
+                        incoming_mode = CrossfadeMode.DISABLED
+                    else:
+                        incoming_mode = self.mass.streams.get_crossfade_mode(queue)
+                        standard_crossfade_duration = get_standard_crossfade_duration(self.mass)
+                    item_crossfade_mode = (
+                        CrossfadeMode.DISABLED
+                        if is_live_track
+                        else tail_crossfade_mode(incoming_mode, queue_track)
+                    )
+                    crossfade_buffer_duration = (
+                        0.0
+                        if is_live_track
+                        else held_tail_seconds(
+                            queue_track.streamdetails.tail_overlap,
+                            item_crossfade_mode,
+                            standard_crossfade_duration,
+                            queue_track.streamdetails.duration,
                         )
-                    except QueueEmpty:
-                        queue_exhausted = True
+                    )
+                    crossfade_buffer_size = frame_aligned_pcm_size(
+                        crossfade_buffer_duration, pcm_format
+                    )
+                    raw_seek_position = queue_track.streamdetails.seek_position
+                    crossfade_smart_fade = None
+                    collect_resident = 0.0
+                    incoming_crossfade_size = crossfade_buffer_size
+                    incoming_audio_buffer = None
+                    build_seconds = 0.0
+                    transition_mode = CrossfadeMode.DISABLED
+                    applied_mode = CrossfadeMode.DISABLED
+                    outgoing_queue_track = last_queue_track
+                    prefetched_size = 0
+                    crossfade_buffer = bytearray()
+                    first_chunk_received = True
+                    source_buffer = queue_track.streamdetails.buffer
+                    holding_back = (
+                        not is_live_track
+                    ) and item_crossfade_mode != CrossfadeMode.DISABLED
+                    intro = None
+                    early_outro = False
+                    outro_end = None
+                    detector = (
+                        None
+                        if is_live_track
+                        else outro_detector(
+                            self.mass,
+                            queue_track,
+                            item_crossfade_mode,
+                            pcm_format,
+                            track_playback_speed,
+                        )
+                    )
+                    self.mass.player_queues.track_loaded_in_buffer(
+                        queue.queue_id, queue_track.queue_item_id
+                    )
+                else:
+                    # get (next) queue item to stream
+                    manual_target, cue_position = flow_log.take_target()
+                    if manual_target is not None:
+                        queue_track = manual_target
+                    elif queue_track is None:
+                        queue_track = start_queue_item
+                    else:
+                        try:
+                            queue_track = await self.mass.player_queues.load_next_queue_item(
+                                queue.queue_id, queue_track.queue_item_id
+                            )
+                        except QueueEmpty:
+                            queue_exhausted = True
+                            break
+                        # the consumer may have left while the next item was loading
+                        if _consumer_left():
+                            return
+                    # the track is this stream's from here on, whether or not it is prepared
+                    # yet, and while the fade into it is still being built
+                    flow_log.current = queue_track
+                    self._item_claims.move_claim(flow_claim, queue_track)
+
+                    if self._flow_stream_needs_restart(queue_track):
                         break
-                    # the consumer may have left while the next item was loading
-                    if _consumer_left():
-                        return
-                # the track is this stream's from here on, whether or not it is prepared
-                # yet, and while the fade into it is still being built
-                flow_log.current = queue_track
-                self._item_claims.move_claim(flow_claim, queue_track)
 
-                if self._flow_stream_needs_restart(queue_track):
-                    break
-
-                if queue_track.streamdetails is None:
-                    self.logger.error(
-                        "No StreamDetails for queue item %s (%s) on queue %s - skipping track",
-                        queue_track.queue_item_id,
+                    if queue_track.streamdetails is None:
+                        self.logger.error(
+                            "No StreamDetails for queue item %s (%s) on queue %s - skipping track",
+                            queue_track.queue_item_id,
+                            queue_track.name,
+                            queue.display_name,
+                        )
+                        continue
+                    is_live_track = is_live_source(
+                        queue_track.streamdetails, queue_track.media_type
+                    )
+                    if is_live_track:
+                        queue_track.streamdetails.queue_id = queue.queue_id
+                    if manual_target is not None:
+                        # An arbitrary jump may have no prepared successor. The outgoing reader
+                        # has closed and given up its provider slot before opening this source.
+                        queue_track.streamdetails.seek_position = cue_position
+                        self.mark_new_playback(queue_track)
+                        try:
+                            prepared = await self.get_audio_buffer(
+                                queue_track,
+                                seek_position_ms=cue_position * 1000,
+                                reason="manual_skip",
+                            )
+                        except MusicAssistantError as err:
+                            self.logger.warning(
+                                "Cannot prepare skip to %s: %s", queue_track.name, err
+                            )
+                            prepared = None
+                        if prepared is None:
+                            if flow_log.skip_event.is_set():
+                                continue
+                            if cue_position and not _consumer_left():
+                                self.mass.create_task(
+                                    self.mass.player_queues.restart_failed_cue(
+                                        queue_track, cue_position, flow_log
+                                    )
+                                )
+                            return
+                    # re-read the effective crossfade settings so a change applies at the
+                    # next track transition instead of the next stream session; a realtime
+                    # source still gets its fade decided from what its boundary can
+                    # actually deliver (see _select_buffered_crossfade)
+                    allow_radio_flow = live_transitions_enabled(self.mass)
+                    if queue_track.media_type != MediaType.TRACK and not (
+                        allow_radio_flow and queue_track.media_type == MediaType.RADIO
+                    ):
+                        incoming_mode = CrossfadeMode.DISABLED
+                    else:
+                        incoming_mode = self.mass.streams.get_crossfade_mode(queue)
+                        standard_crossfade_duration = get_standard_crossfade_duration(self.mass)
+                    # the item before fades into this one as the queue is set; a declared
+                    # overlap only concerns this item's own tail, into the item after it
+                    item_crossfade_mode = (
+                        CrossfadeMode.DISABLED
+                        if is_live_track
+                        else tail_crossfade_mode(incoming_mode, queue_track)
+                    )
+                    tail_overlap = queue_track.streamdetails.tail_overlap
+                    if item_crossfade_mode not in (crossfade_mode, CrossfadeMode.VOICE_OVER):
+                        self.logger.debug(
+                            "Crossfade mode for queue %s changed mid-session: %s -> %s",
+                            queue.display_name,
+                            crossfade_mode,
+                            item_crossfade_mode,
+                        )
+                        crossfade_mode = item_crossfade_mode
+                    self.logger.debug(
+                        "Start Streaming queue track: %s (%s) for queue %s",
+                        queue_track.streamdetails.uri,
                         queue_track.name,
                         queue.display_name,
                     )
-                    continue
-                if manual_target is not None:
-                    # An arbitrary jump may have no prepared successor. The outgoing reader
-                    # has closed and given up its provider slot before opening this source.
-                    queue_track.streamdetails.seek_position = cue_position
-                    self.mark_new_playback(queue_track)
-                    try:
-                        prepared = await self.get_audio_buffer(
-                            queue_track, seek_position_ms=cue_position * 1000, reason="manual_skip"
+                    # last chance to bail before mutating the stream log: a newer producer
+                    # may have taken over while we were awaiting load_next_queue_item
+                    if _superseded():
+                        self.logger.debug(
+                            "Flow stream for queue %s superseded - exiting before playlog append",
+                            queue.display_name,
                         )
-                    except MusicAssistantError as err:
-                        self.logger.warning("Cannot prepare skip to %s: %s", queue_track.name, err)
-                        prepared = None
-                    if prepared is None:
-                        if flow_log.skip_event.is_set():
-                            continue
-                        if cue_position and not _consumer_left():
-                            self.mass.create_task(
-                                self.mass.player_queues.restart_failed_cue(
-                                    queue_track, cue_position, flow_log
-                                )
-                            )
                         return
-                # re-read the effective crossfade settings so a change applies at the
-                # next track transition instead of the next stream session; a realtime
-                # source still gets its fade decided from what its boundary can
-                # actually deliver (see _select_buffered_crossfade)
-                if queue_track.media_type != MediaType.TRACK:
-                    incoming_mode = CrossfadeMode.DISABLED
-                else:
-                    incoming_mode = self.mass.streams.get_crossfade_mode(queue)
-                    standard_crossfade_duration = get_standard_crossfade_duration(self.mass)
-                # the item before fades into this one as the queue is set; a declared
-                # overlap only concerns this item's own tail, into the item after it
-                item_crossfade_mode = tail_crossfade_mode(incoming_mode, queue_track)
-                tail_overlap = queue_track.streamdetails.tail_overlap
-                if item_crossfade_mode not in (crossfade_mode, CrossfadeMode.VOICE_OVER):
-                    self.logger.debug(
-                        "Crossfade mode for queue %s changed mid-session: %s -> %s",
-                        queue.display_name,
-                        crossfade_mode,
-                        item_crossfade_mode,
+                    track_playback_speed = cast(
+                        "float", queue_track.extra_attributes.get("playback_speed", 1.0)
                     )
-                    crossfade_mode = item_crossfade_mode
-                self.logger.debug(
-                    "Start Streaming queue track: %s (%s) for queue %s",
-                    queue_track.streamdetails.uri,
-                    queue_track.name,
-                    queue.display_name,
-                )
-                # last chance to bail before mutating the stream log: a newer producer
-                # may have taken over while we were awaiting load_next_queue_item
-                if _superseded():
-                    self.logger.debug(
-                        "Flow stream for queue %s superseded - exiting before playlog append",
-                        queue.display_name,
-                    )
-                    return
-                track_playback_speed = cast(
-                    "float", queue_track.extra_attributes.get("playback_speed", 1.0)
-                )
-                # calculate crossfade buffer size: the ceiling for this item's holdback
-                crossfade_buffer_duration = held_tail_seconds(
-                    tail_overlap,
-                    item_crossfade_mode,
-                    standard_crossfade_duration,
-                    queue_track.streamdetails.duration,
-                )
-                frame_size = pcm_frame_size(pcm_format)
-                crossfade_buffer_size = frame_aligned_pcm_size(
-                    crossfade_buffer_duration, pcm_format
-                )
-
-                # raw_seek_position feeds the PCM buffer; streamdetails.seek_position
-                # (overwritten below) only drives reported elapsed time.
-                raw_seek_position = queue_track.streamdetails.seek_position
-                # Build eagerly so seek_position is set before PlayLogEntry is appended —
-                # consumer-paced mix() would otherwise let the queue briefly report 0.
-                crossfade_smart_fade: SmartFade | None = None
-                collect_resident = 0.0
-                incoming_crossfade_size = crossfade_buffer_size
-                incoming_audio_buffer: AudioBuffer | None = None
-                build_seconds = 0.0
-                transition_mode = CrossfadeMode.DISABLED
-                applied_mode = CrossfadeMode.DISABLED
-                outgoing_queue_track = last_queue_track
-                if last_fadeout_part and last_streamdetails:
-                    incoming_duration = 0.0
-                    # a tail overlap the outgoing item declared plays into the item it was
-                    # planned against, whatever the queue's crossfade setting
-                    requested_mode = incoming_mode
-                    if (
-                        manual_target is None
-                        and (declared := last_streamdetails.tail_overlap) is not None
-                    ):
-                        requested_mode = (
-                            CrossfadeMode.VOICE_OVER
-                            if queue_track.queue_item_id == declared.next_queue_item_id
-                            else CrossfadeMode.DISABLED
-                        )
-                    if (
-                        manual_target is not None
-                        or requested_mode == CrossfadeMode.VOICE_OVER
-                        or (crossfade_buffer_size > 0 and requested_mode != CrossfadeMode.DISABLED)
-                    ):
-                        # the incoming track's audio may still be on its way: make sure it
-                        # is being prepared, and play the tail out plainly meanwhile. A
-                        # pause here costs the player its lead, a shorter tail only costs
-                        # the fade some of its window.
-                        preparation = (
-                            self.mass.player_queues.prepare_next_audio_buffer(
-                                queue.queue_id, last_queue_track.queue_item_id
-                            )
-                            if last_queue_track is not None and manual_target is None
-                            else None
-                        )
-                        played_out = 0
-                        async with aclosing(
-                            self._play_tail_out(
-                                last_fadeout_part, pcm_format, queue_track, preparation
-                            )
-                        ) as tail_play_out:
-                            async for pcm_slice in tail_play_out:
-                                if _superseded():
-                                    return
-                                yield pcm_slice
-                                played_out += len(pcm_slice)
-                        last_fadeout_part = last_fadeout_part[played_out:]
-                        transition_mode, incoming_duration = self._select_buffered_crossfade(
-                            queue_track.streamdetails,
-                            requested_mode,
+                    # calculate crossfade buffer size: the ceiling for this item's holdback
+                    crossfade_buffer_duration = (
+                        0.0
+                        if is_live_track
+                        else held_tail_seconds(
+                            tail_overlap,
+                            item_crossfade_mode,
                             standard_crossfade_duration,
-                            fade_out_seconds=len(last_fadeout_part) / pcm_sample_size,
-                            playback_speed=track_playback_speed,
-                            manual_skip=manual_target is not None,
+                            queue_track.streamdetails.duration,
                         )
-                    if transition_mode == CrossfadeMode.DISABLED:
-                        # nothing to fade into: flush the held-back tail of the previous track
-                        for pcm_slice in iter_pcm_slices(last_fadeout_part, pcm_format, 1000):
-                            yield pcm_slice
-                            await asyncio.sleep(0)
-                        last_fadeout_part = b""
-                        last_streamdetails = None
-                        last_play_log_entry = None
-                        last_queue_track = None
-                    else:
-                        assert queue_track.streamdetails.buffer is not None
-                        incoming_audio_buffer = cast(
-                            "AudioBuffer", queue_track.streamdetails.buffer
-                        )
-                        incoming_crossfade_size = frame_aligned_pcm_size(
-                            incoming_duration, pcm_format
-                        )
-                        collect_resident = incoming_audio_buffer.duration_available
-                item_stream = await incoming_prefetcher.take(queue_track, int(raw_seek_position))
-                prefetched_size = incoming_prefetcher.collected_at_handover if item_stream else 0
-                if item_stream is None:
-                    item_stream = self.get_queue_item_stream(
-                        queue_track,
-                        pcm_format=pcm_format,
-                        seek_position=int(raw_seek_position),
-                        exact_seek=bool(cue_position),
-                        playback_speed=track_playback_speed,
-                        raise_on_error=False,
-                        session_id=flow_session_id,
-                        prepared_buffer=incoming_audio_buffer,
+                    )
+                    crossfade_buffer_size = frame_aligned_pcm_size(
+                        crossfade_buffer_duration, pcm_format
                     )
 
-                # Scan after prefetch handover so the overlap and body share one
-                # decoder. Leave initial plays, seeks and planned voice timing intact.
-                intro = None
-                if (
-                    flow_log
-                    and not raw_seek_position
-                    and transition_mode != CrossfadeMode.VOICE_OVER
-                ):
-                    intro = intro_scan_for(self.mass, queue_track, pcm_format, track_playback_speed)
-                    if intro is not None:
-                        item_stream = intro.trim_intro_pcm(item_stream, pcm_format)
+                    # raw_seek_position feeds the PCM buffer; streamdetails.seek_position
+                    # (overwritten below) only drives reported elapsed time.
+                    raw_seek_position = queue_track.streamdetails.seek_position
+                    # Build eagerly so seek_position is set before PlayLogEntry is appended —
+                    # consumer-paced mix() would otherwise let the queue briefly report 0.
+                    crossfade_smart_fade = None
+                    collect_resident = 0.0
+                    incoming_crossfade_size = crossfade_buffer_size
+                    incoming_audio_buffer = None
+                    build_seconds = 0.0
+                    transition_mode = CrossfadeMode.DISABLED
+                    applied_mode = CrossfadeMode.DISABLED
+                    outgoing_queue_track = last_queue_track
+                    if last_fadeout_part and last_streamdetails:
+                        if is_live_track:
+                            for pcm_slice in iter_pcm_slices(last_fadeout_part, pcm_format, 1000):
+                                yield pcm_slice
+                                await asyncio.sleep(0)
+                            last_fadeout_part = b""
+                            last_streamdetails = None
+                            last_play_log_entry = None
+                            last_queue_track = None
+                        else:
+                            incoming_duration = 0.0
+                            # a tail overlap the outgoing item declared plays into the item it was
+                            # planned against, whatever the queue's crossfade setting
+                            requested_mode = incoming_mode
+                            if (
+                                manual_target is None
+                                and (declared := last_streamdetails.tail_overlap) is not None
+                            ):
+                                requested_mode = (
+                                    CrossfadeMode.VOICE_OVER
+                                    if queue_track.queue_item_id == declared.next_queue_item_id
+                                    else CrossfadeMode.DISABLED
+                                )
+                            if (
+                                manual_target is not None
+                                or requested_mode == CrossfadeMode.VOICE_OVER
+                                or (
+                                    crossfade_buffer_size > 0
+                                    and requested_mode != CrossfadeMode.DISABLED
+                                )
+                            ):
+                                # the incoming track's audio may still be on its way: make sure it
+                                # is being prepared, and play the tail out plainly meanwhile. A
+                                # pause here costs the player its lead, a shorter tail only costs
+                                # the fade some of its window.
+                                preparation = (
+                                    self.mass.player_queues.prepare_next_audio_buffer(
+                                        queue.queue_id, last_queue_track.queue_item_id
+                                    )
+                                    if last_queue_track is not None and manual_target is None
+                                    else None
+                                )
+                                played_out = 0
+                                async with aclosing(
+                                    self._play_tail_out(
+                                        last_fadeout_part, pcm_format, queue_track, preparation
+                                    )
+                                ) as tail_play_out:
+                                    async for pcm_slice in tail_play_out:
+                                        if _superseded():
+                                            return
+                                        yield pcm_slice
+                                        played_out += len(pcm_slice)
+                                last_fadeout_part = last_fadeout_part[played_out:]
+                                transition_mode, incoming_duration = (
+                                    self._select_buffered_crossfade(
+                                        queue_track.streamdetails,
+                                        requested_mode,
+                                        standard_crossfade_duration,
+                                        fade_out_seconds=len(last_fadeout_part) / pcm_sample_size,
+                                        playback_speed=track_playback_speed,
+                                        manual_skip=manual_target is not None,
+                                    )
+                                )
+                            if transition_mode == CrossfadeMode.DISABLED:
+                                # nothing to fade into: flush the held-back tail of the previous track
+                                for pcm_slice in iter_pcm_slices(
+                                    last_fadeout_part, pcm_format, 1000
+                                ):
+                                    yield pcm_slice
+                                    await asyncio.sleep(0)
+                                last_fadeout_part = b""
+                                last_streamdetails = None
+                                last_play_log_entry = None
+                                last_queue_track = None
+                            else:
+                                assert queue_track.streamdetails.buffer is not None
+                                incoming_audio_buffer = cast(
+                                    "AudioBuffer", queue_track.streamdetails.buffer
+                                )
+                                incoming_crossfade_size = frame_aligned_pcm_size(
+                                    incoming_duration, pcm_format
+                                )
+                                collect_resident = incoming_audio_buffer.duration_available
+                    prefetched_stream = await incoming_prefetcher.take(
+                        queue_track, int(raw_seek_position)
+                    )
+                    prefetched_size = (
+                        incoming_prefetcher.collected_at_handover if prefetched_stream else 0
+                    )
+                    if prefetched_stream is not None:
+                        item_stream = prefetched_stream
+                    else:
+                        item_stream = self.get_queue_item_stream(
+                            queue_track,
+                            pcm_format=pcm_format,
+                            seek_position=int(raw_seek_position),
+                            exact_seek=bool(cue_position),
+                            playback_speed=track_playback_speed,
+                            raise_on_error=False,
+                            session_id=flow_session_id,
+                            prepared_buffer=incoming_audio_buffer,
+                        )
 
+                    # Scan after prefetch handover so the overlap and body share one
+                    # decoder. Leave initial plays, seeks and planned voice timing intact.
+                    intro = None
+                    if (
+                        not is_live_track
+                        and flow_log
+                        and not raw_seek_position
+                        and transition_mode != CrossfadeMode.VOICE_OVER
+                    ):
+                        intro = intro_scan_for(
+                            self.mass, queue_track, pcm_format, track_playback_speed
+                        )
+                        if intro is not None:
+                            item_stream = intro.trim_intro_pcm(item_stream, pcm_format)
+
+                live_switched = False
                 # closing here releases the decoders on an early exit,
                 # instead of leaving them to the garbage collector
                 async with aclosing(item_stream):
-                    if intro is not None:
-                        # Both beat planners need the media offset found by the scanner.
-                        # Read its first result once, then replay it through the same stream.
-                        head = await anext(item_stream, b"")
-                        raw_seek_position += intro.skipped_seconds
-                        queue_track.streamdetails.seek_position = raw_seek_position
-                        item_stream = _continue_mix(head, item_stream)
-                    if incoming_audio_buffer is not None and last_streamdetails is not None:
-                        build_started = asyncio.get_event_loop().time()
-                        crossfade_smart_fade = await self.smart_fades_mixer.build(
-                            fade_in_streamdetails=queue_track.streamdetails,
-                            fade_out_streamdetails=last_streamdetails,
-                            pcm_format=pcm_format,
-                            standard_crossfade_duration=standard_crossfade_duration,
-                            mode=transition_mode,
-                            fade_out_data=last_fadeout_part,
-                            fade_in_bytes_len=incoming_crossfade_size,
-                            manual_skip=manual_target is not None,
-                            preset=transition_preset(self.mass),
-                            early_cut=early_outro,
-                            manual_end=manual_end if track_playback_speed == 1 else None,
-                            cue_position=raw_seek_position,
-                        )
-                        build_seconds = asyncio.get_event_loop().time() - build_started
-                        # Limit the mix before conversion back to integer PCM can clip it.
-                        if flow_limiter_enabled(self.mass):
-                            crossfade_smart_fade.master_limiter = True
-                        timing_info = crossfade_smart_fade.timing_info
-                        applied_mode = applied_crossfade_mode(crossfade_smart_fade, transition_mode)
-                        if isinstance(crossfade_smart_fade, StandardCrossFade):
-                            # A standard fade blends its overlap and passes everything after it
-                            # through untouched, so only the overlap has to be in hand before
-                            # the transition can start. Holding back the rest buys nothing and
-                            # keeps the player waiting - a smart fade does need its full window,
-                            # which is only chosen when the analysis it needs is already there.
-                            incoming_crossfade_size = crossfade_smart_fade.incoming_size
-                        if not cue_position:
-                            queue_track.streamdetails.seek_position = (
-                                raw_seek_position
-                                + fade_in_share_seconds(timing_info) * track_playback_speed
+                    if existing_play_log_entry is not None:
+                        play_log_entry = existing_play_log_entry
+                    else:
+                        if intro is not None:
+                            # Both beat planners need the media offset found by the scanner.
+                            # Read its first result once, then replay it through the same stream.
+                            head = await anext(item_stream, b"")
+                            raw_seek_position += intro.skipped_seconds
+                            queue_track.streamdetails.seek_position = raw_seek_position
+                            item_stream = _continue_mix(head, item_stream)
+                        if incoming_audio_buffer is not None and last_streamdetails is not None:
+                            build_started = asyncio.get_event_loop().time()
+                            crossfade_smart_fade = await self.smart_fades_mixer.build(
+                                fade_in_streamdetails=queue_track.streamdetails,
+                                fade_out_streamdetails=last_streamdetails,
+                                pcm_format=pcm_format,
+                                standard_crossfade_duration=standard_crossfade_duration,
+                                mode=transition_mode,
+                                fade_out_data=last_fadeout_part,
+                                fade_in_bytes_len=incoming_crossfade_size,
+                                manual_skip=manual_target is not None,
+                                preset=transition_preset(self.mass),
+                                early_cut=early_outro,
+                                manual_end=manual_end if track_playback_speed == 1 else None,
+                                cue_position=raw_seek_position,
                             )
-                    # no fade is credited to this track until one is really rendered below
-                    self._report_crossfade_mode(
-                        queue.queue_id,
-                        queue_track,
-                        pcm_format,
-                        CrossfadeMode.DISABLED,
-                        flow_session_id,
-                        overlay_enabled=overlay_active(queue),
-                    )
-                    # append to play log so the queue controller can work out which track is playing
-                    play_log_entry = PlayLogEntry(
-                        queue_track.queue_item_id,
-                        seek_position=queue_track.streamdetails.seek_position,
-                    )
-                    flow_log.append(play_log_entry)
+                            build_seconds = asyncio.get_event_loop().time() - build_started
+                            # Limit the mix before conversion back to integer PCM can clip it.
+                            if flow_limiter_enabled(self.mass):
+                                crossfade_smart_fade.master_limiter = True
+                            timing_info = crossfade_smart_fade.timing_info
+                            applied_mode = applied_crossfade_mode(
+                                crossfade_smart_fade, transition_mode
+                            )
+                            if isinstance(crossfade_smart_fade, StandardCrossFade):
+                                # A standard fade blends its overlap and passes everything after it
+                                # through untouched, so only the overlap has to be in hand before
+                                # the transition can start. Holding back the rest buys nothing and
+                                # keeps the player waiting - a smart fade does need its full window,
+                                # which is only chosen when the analysis it needs is already there.
+                                incoming_crossfade_size = crossfade_smart_fade.incoming_size
+                            if not cue_position:
+                                queue_track.streamdetails.seek_position = (
+                                    raw_seek_position
+                                    + fade_in_share_seconds(timing_info) * track_playback_speed
+                                )
+                        # no fade is credited to this track until one is really rendered below
+                        self._report_crossfade_mode(
+                            queue.queue_id,
+                            queue_track,
+                            pcm_format,
+                            CrossfadeMode.DISABLED,
+                            flow_session_id,
+                            overlay_enabled=overlay_active(queue),
+                        )
+                        # append to play log so the queue controller can work out which track is playing
+                        play_log_entry = PlayLogEntry(
+                            queue_track.queue_item_id,
+                            seek_position=queue_track.streamdetails.seek_position,
+                        )
+                        flow_log.append(play_log_entry)
 
-                    bytes_written = 0
-                    crossfade_buffer = bytearray()
-                    first_chunk_received = False
-                    # the buffer this item plays from, as of its first chunk: a stop detaches it
-                    # from the streamdetails before it releases it, which the duration writeback
-                    # must see
-                    source_buffer: AudioBuffer | None = None
-                    holding_back = item_crossfade_mode != CrossfadeMode.DISABLED
-                    early_outro = False
-                    outro_end: int | None = None
-                    detector = outro_detector(
-                        self.mass,
-                        queue_track,
-                        item_crossfade_mode,
-                        pcm_format,
-                        track_playback_speed,
-                    )
+                        bytes_written = 0
+                        crossfade_buffer = bytearray()
+                        first_chunk_received = False
+                        # the buffer this item plays from, as of its first chunk: a stop detaches it
+                        # from the streamdetails before it releases it, which the duration writeback
+                        # must see
+                        source_buffer = None
+                        holding_back = (
+                            not is_live_track
+                        ) and item_crossfade_mode != CrossfadeMode.DISABLED
+                        early_outro = False
+                        outro_end = None
+                        detector = (
+                            None
+                            if is_live_track
+                            else outro_detector(
+                                self.mass,
+                                queue_track,
+                                item_crossfade_mode,
+                                pcm_format,
+                                track_playback_speed,
+                            )
+                        )
 
                     async for chunk in item_stream:
                         # if a newer producer has taken over this queue, stop sending
@@ -3043,6 +3213,113 @@ class StreamsAudio:
                             self.mass.player_queues.track_loaded_in_buffer(
                                 queue.queue_id, queue_track.queue_item_id
                             )
+
+                        if (
+                            flow_log.skip_event.is_set()
+                            and flow_log.live_transition
+                            and not last_fadeout_part
+                        ):
+                            live_duration = flow_log.skip_duration
+                            live_target, live_cue = flow_log.take_target()
+                            if live_target is None or live_target.streamdetails is None:
+                                flow_log.cancel_request()
+                            else:
+                                await incoming_prefetcher.close()
+                                seed_a = bytes(crossfade_buffer) + chunk
+                                crossfade_buffer = bytearray()
+                                target_is_live = is_live_source(
+                                    live_target.streamdetails, live_target.media_type
+                                )
+                                target_speed = cast(
+                                    "float",
+                                    live_target.extra_attributes.get("playback_speed", 1.0),
+                                )
+                                if target_is_live:
+                                    live_target.streamdetails.queue_id = queue.queue_id
+
+                                open_target_fn = partial(
+                                    self._open_live_transition_target,
+                                    live_target,
+                                    target_is_live=target_is_live,
+                                    live_cue=live_cue,
+                                    target_speed=target_speed,
+                                    pcm_format=pcm_format,
+                                    flow_session_id=flow_session_id,
+                                )
+                                close_source_a_fn = partial(
+                                    _close_live_source_a,
+                                    item_stream,
+                                    source_buffer,
+                                )
+                                outcome = LiveTransitionOutcome()
+                                use_handover = requires_single_stream_handover(
+                                    self.mass,
+                                    queue_track.streamdetails,
+                                    live_target.streamdetails,
+                                )
+                                transition_fn = (
+                                    buffered_tail_handover
+                                    if use_handover
+                                    else dual_stream_live_transition
+                                )
+                                async with aclosing(
+                                    transition_fn(
+                                        item_stream,
+                                        seed_a,
+                                        open_target_fn,
+                                        close_source_a_fn,
+                                        pcm_format,
+                                        live_duration,
+                                        outcome,
+                                        options=LiveTransitionOptions(
+                                            preset=transition_preset(self.mass),
+                                            master_limiter=flow_limiter_enabled(self.mass),
+                                            logger=self.logger,
+                                        ),
+                                    )
+                                ) as live_stream:
+                                    async for live_chunk in live_stream:
+                                        if _superseded():
+                                            return
+                                        yield live_chunk
+                                flow_log.mixing_skip = False
+                                if outcome.switched and outcome.next_stream is not None:
+                                    a_total = bytes_written + outcome.a_credited_bytes
+                                    a_secs = a_total / pcm_sample_size
+                                    queue_track.streamdetails.seconds_streamed = a_secs
+                                    play_log_entry.seconds_streamed = a_secs
+                                    live_target.streamdetails.seek_position = (
+                                        live_cue + outcome.b_seek_offset
+                                    )
+                                    next_entry = PlayLogEntry(
+                                        live_target.queue_item_id,
+                                        seek_position=live_target.streamdetails.seek_position,
+                                    )
+                                    flow_log.append(next_entry)
+                                    flow_log.current = live_target
+                                    self._item_claims.move_claim(flow_claim, live_target)
+                                    adopted_item = live_target
+                                    adopted_stream = outcome.next_stream
+                                    adopted_entry = next_entry
+                                    adopted_bytes = outcome.b_credited_bytes
+                                    live_switched = True
+                                    break
+                                # Failed or timed out — keep Source A alive if it was not closed.
+                                flow_log.cancel_request()
+                                bytes_written += outcome.a_credited_bytes
+                                if not outcome.source_a_closed:
+                                    self.mass.player_queues.restore_failed_live_transition(
+                                        queue.queue_id, queue_track, flow_log
+                                    )
+                                    if outcome.pending_a_task is not None:
+                                        pending_chunk = await outcome.pending_a_task
+                                        if pending_chunk:
+                                            yield pending_chunk
+                                            bytes_written += len(pending_chunk)
+                                    if outcome.source_a_eof:
+                                        break
+                                    continue
+                                break
 
                         if flow_log.skip_event.is_set() and not last_fadeout_part:
                             crossfade_buffer.extend(chunk)
@@ -3324,6 +3601,9 @@ class StreamsAudio:
                         ):
                             break
 
+                if live_switched:
+                    continue
+
                 if _superseded():
                     # a stop ends the session before it releases its audio (a clean EOF):
                     # booked as finished, the queue would end and resume from its start
@@ -3406,7 +3686,9 @@ class StreamsAudio:
                 # armed late (or not at all) leaves less than that
                 min_fade_out_bytes = min_fade_out_size(item_crossfade_mode, pcm_format)
                 if interrupted:
-                    size = min(len(crossfade_buffer), int(flow_log.skip_duration * pcm_sample_size))
+                    size = min(
+                        len(crossfade_buffer), round(flow_log.skip_duration * pcm_sample_size)
+                    )
                     last_fadeout_part = bytes(crossfade_buffer[: size - size % frame_size])
                     last_streamdetails = queue_track.streamdetails
                     last_queue_track = queue_track
@@ -3446,7 +3728,7 @@ class StreamsAudio:
                 # streamed length must not be written back as the item's duration
                 source_buffer = source_buffer or queue_track.streamdetails.buffer
                 source_aborted = source_buffer is not None and source_buffer.cancelled
-                if not source_aborted and not interrupted and not early_outro:
+                if not source_aborted and not interrupted and not early_outro and not is_live_track:
                     # the held-back crossfade tail still counts as this track's media-time
                     tail_seconds = len(last_fadeout_part) / pcm_sample_size
                     # streamdetails.duration is in media-time; seconds_streamed is stream-time
@@ -3507,6 +3789,9 @@ class StreamsAudio:
             ):
                 pq_data.flow_mode_stream_log = replaced_log
             self._item_claims.move_claim(flow_claim, None)
+            if adopted_stream is not None:
+                with suppress(Exception):
+                    await adopted_stream.aclose()
             await incoming_prefetcher.close()
         #### HANDLE END OF QUEUE FLOW STREAM
         # skip end-of-queue bookkeeping if a newer producer has superseded us;
@@ -3540,6 +3825,57 @@ class StreamsAudio:
             # inform the queue controller that all audio data has been generated
             # so it can handle the case where new items were added after the flow stream ended
             self.mass.player_queues.queue_buffer_completed(queue.queue_id, queue_exhausted)
+
+    async def _open_live_transition_target(
+        self,
+        live_target: QueueItem,
+        *,
+        target_is_live: bool,
+        live_cue: int,
+        target_speed: float,
+        pcm_format: AudioFormat,
+        flow_session_id: str,
+    ) -> tuple[AsyncGenerator[bytes], float]:
+        """Open the incoming stream for a live transition (radio or regular track)."""
+        assert live_target.streamdetails is not None
+        if target_is_live:
+            live_target.streamdetails.seek_position = 0
+            self.mark_new_playback(live_target)
+            stream_b = self.get_queue_item_stream(
+                live_target,
+                pcm_format=pcm_format,
+                seek_position=0,
+                playback_speed=1.0,
+                raise_on_error=False,
+                session_id=flow_session_id,
+            )
+            return stream_b, 0.0
+        live_target.streamdetails.seek_position = live_cue
+        self.mark_new_playback(live_target)
+        prepared_b = await self.get_audio_buffer(
+            live_target,
+            seek_position_ms=live_cue * 1000,
+            reason="live_transition",
+        )
+        if prepared_b is None:
+            raise AudioError(f"Cannot prepare live transition target {live_target.name}")
+        stream_b = self.get_queue_item_stream(
+            live_target,
+            pcm_format=pcm_format,
+            seek_position=live_cue,
+            exact_seek=bool(live_cue),
+            playback_speed=target_speed,
+            raise_on_error=False,
+            session_id=flow_session_id,
+            prepared_buffer=prepared_b,
+        )
+        if live_cue == 0:
+            intro = intro_scan_for(self.mass, live_target, pcm_format, target_speed)
+            if intro is not None:
+                trimmed = intro.trim_intro_pcm(stream_b, pcm_format)
+                head = await anext(trimmed, b"")
+                return prepend_bytes(head, trimmed), intro.skipped_seconds
+        return stream_b, 0.0
 
     async def get_overlay_mixed_stream(
         self,
@@ -5979,6 +6315,8 @@ class StreamsAudio:
         # live audio (radio or plugin) cannot be flowed; let the
         # queue controller fall back to single-item streaming for this item
         if queue_track.media_type == MediaType.RADIO:
+            if live_transitions_enabled(self.mass):
+                return False
             self.logger.info(
                 "Live media item %s (%s, %s) encountered in flow stream "
                 "- breaking out to single item stream",
@@ -6114,3 +6452,13 @@ class StreamsAudio:
             # seeks by bitrate or the Xing TOC instead of decoding up to the position: exact for
             # CBR, while VBR lands seconds off with a TOC and can be minutes off without one
             add_input_fflag(extra_input_args, "+fastseek")
+
+
+async def _close_live_source_a(
+    stream: AsyncGenerator[bytes],
+    source_buffer: AudioBuffer | None,
+) -> None:
+    """Close the outgoing live transition stream and clear its unconsumed buffer."""
+    await stream.aclose()
+    if source_buffer is not None and not source_buffer.has_readers and not source_buffer.eof:
+        await source_buffer.clear()

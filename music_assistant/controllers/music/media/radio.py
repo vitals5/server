@@ -86,6 +86,11 @@ class RadioController(MediaControllerBase[Radio]):
             self.import_radios,
             required_scope=Scope.LIBRARY_WRITE,
         )
+        self.mass.register_api_command(
+            f"music/{api_base}/live_preview",
+            self._live_preview_command,
+            required_scope=Scope.QUEUES_CONTROL,
+        )
 
     @property
     def summary_query(self) -> tuple[str, dict[str, Any]]:
@@ -480,3 +485,48 @@ class RadioController(MediaControllerBase[Radio]):
             await self.set_favorite(
                 library_item.item_id, True, await self.mass.music.acting_user_ids()
             )
+
+    async def get_live_preview_url(
+        self,
+        provider_instance_id_or_domain: str,
+        item_id: str,
+        duration: int = 600,
+    ) -> dict[str, Any]:
+        """
+        Return a short-lived URL for a server-hosted live AAC radio preview.
+
+        :param provider_instance_id_or_domain: Provider that holds the radio station.
+        :param item_id: Radio station identifier on that provider.
+        :param duration: Maximum seconds to stream, clamped to 10-600.
+        :raises InvalidDataError: Non-integer duration.
+        """
+        if type(duration) is not int:
+            raise InvalidDataError("Live preview duration must be an integer")
+        duration = min(600, max(10, duration))
+        await self.get_provider_item(item_id, provider_instance_id_or_domain)
+        return {
+            "url": self.mass.webserver.create_preview_url(
+                provider_instance_id_or_domain,
+                item_id,
+                start=0,
+                duration=duration,
+                media_type=MediaType.RADIO,
+            ),
+            "is_live": True,
+            "duration": duration,
+        }
+
+    async def _live_preview_command(
+        self,
+        provider_instance_id_or_domain: str,
+        item_id: str,
+        duration: Any = 600,
+    ) -> dict[str, Any]:
+        """
+        Return a server-hosted live AAC preview stream URL for a radio station.
+
+        :param provider_instance_id_or_domain: Music provider that holds the station.
+        :param item_id: Radio identifier on that provider.
+        :param duration: Integer maximum seconds, clamped to 10-600.
+        """
+        return await self.get_live_preview_url(provider_instance_id_or_domain, item_id, duration)

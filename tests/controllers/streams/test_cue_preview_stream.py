@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from music_assistant_models.enums import ContentType, StreamType
+from music_assistant_models.enums import ContentType, MediaType, StreamType
 from music_assistant_models.errors import InvalidDataError
 from music_assistant_models.media_items import AudioFormat
 
@@ -168,3 +168,47 @@ async def test_decoder_uses_track_length_for_seek(
 
 async def _short_audio() -> AsyncGenerator[bytes]:
     yield seconds(5)
+
+
+async def test_live_radio_preview_clamps_duration_and_rejects_seek(
+    preview: tuple[SlotRig, StreamDetails],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Radio previews allow start=0 (capped at 600s) and reject any non-zero seek."""
+    rig, details = preview
+    details.duration = None
+    details.is_realtime = True
+
+    async def pcm() -> AsyncGenerator[bytes]:
+        yield b"pcm"
+
+    async def encode(**kwargs: Any) -> AsyncGenerator[bytes]:
+        assert kwargs["extra_input_args"] == ["-t", "600"]
+        assert await anext(kwargs["audio_input"]) == b"pcm"
+        yield b"aac-live"
+
+    monkeypatch.setattr(rig.audio, "get_media_stream", MagicMock(return_value=pcm()))
+    monkeypatch.setattr("music_assistant.controllers.streams.controller.get_ffmpeg_stream", encode)
+
+    with pytest.raises(InvalidDataError):
+        await anext(
+            StreamsController.get_preview_stream(
+                rig.mass.streams,
+                INSTANCE,
+                details.item_id,
+                media_type=MediaType.RADIO,
+                start=10,
+                duration=120,
+            )
+        )
+    assert not rig.opened
+
+    stream = StreamsController.get_preview_stream(
+        rig.mass.streams,
+        INSTANCE,
+        details.item_id,
+        media_type=MediaType.RADIO,
+        start=0,
+        duration=999,
+    )
+    assert [part async for part in stream] == [b"aac-live"]
