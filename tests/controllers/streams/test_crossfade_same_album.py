@@ -9,7 +9,9 @@ from music_assistant_models.enums import CrossfadeMode, MediaType
 from music_assistant_models.media_items import Album, ItemMapping, ProviderMapping
 from music_assistant_models.queue_item import QueueItem, QueueItemOrigin
 
+from music_assistant.constants import CONF_DJ_MODE_ENABLED, CONF_PLAYER_QUEUES
 from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.streams.constants import CONF_ALLOW_CROSSFADE_SAME_ALBUM
 from tests.controllers.streams.transition_rig import (
     OTHER_PROVIDER_ALBUM,
     PROVIDER_ALBUM,
@@ -43,12 +45,22 @@ PLAYLIST_ORIGIN = QueueItemOrigin(
 )
 
 
-def _audio(next_item: QueueItem, allow_same_album: bool = False) -> StreamsAudio:
+def _audio(
+    next_item: QueueItem, allow_same_album: bool = False, *, dj_mode: bool = False
+) -> StreamsAudio:
     """Build a StreamsAudio whose queue reports the given (unloaded) next item."""
     mass = MagicMock()
     mass.player_queues.get.return_value = MagicMock()
     mass.player_queues.get_next_item.return_value = next_item
-    mass.config.get_raw_core_config_value.return_value = allow_same_album
+
+    def _config_value(core: str, key: str, default: Any = None) -> Any:
+        if core == CONF_PLAYER_QUEUES and key == CONF_DJ_MODE_ENABLED:
+            return dj_mode
+        if core == "streams" and key == CONF_ALLOW_CROSSFADE_SAME_ALBUM:
+            return allow_same_album
+        return default
+
+    mass.config.get_raw_core_config_value.side_effect = _config_value
     return StreamsAudio(cast("Any", mass))
 
 
@@ -150,4 +162,20 @@ def test_album_play_is_crossfaded_when_the_user_allows_it() -> None:
         album_queue_item("track-1", None, origin=ALBUM_ORIGIN),
         album_queue_item("track-2", None, origin=ALBUM_ORIGIN),
         allow_same_album=True,
+    )
+
+
+def test_same_album_is_crossfaded_when_dj_mode_is_enabled() -> None:
+    """DJ Mode always allows crossfades between same-album and same-folder tracks."""
+    assert _crossfade_allowed(
+        album_queue_item("track-1", LIBRARY_ALBUM),
+        album_queue_item("track-2", PROVIDER_ALBUM),
+        allow_same_album=False,
+        dj_mode=True,
+    )
+    assert _crossfade_allowed(
+        album_queue_item("track-1", None, origin=ALBUM_ORIGIN),
+        album_queue_item("track-2", None, origin=ALBUM_ORIGIN),
+        allow_same_album=False,
+        dj_mode=True,
     )

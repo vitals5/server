@@ -193,6 +193,7 @@ from music_assistant.helpers.audio import (
     store_measured_duration,
 )
 from music_assistant.helpers.compare import compare_item_ids
+from music_assistant.helpers.dj_mode import dj_mode_enabled
 from music_assistant.helpers.dsp import ComplexFilter, filter_to_ffmpeg_params
 from music_assistant.helpers.ffmpeg import (
     FFMpeg,
@@ -3941,7 +3942,7 @@ class StreamsAudio:
         if next_item.media_type != MediaType.TRACK:
             self.logger.debug("Skipping crossfade: next item is not a track")
             return False
-        allow_same_album = self.mass.config.get_raw_core_config_value(
+        allow_same_album = dj_mode_enabled(self.mass) or self.mass.config.get_raw_core_config_value(
             "streams", CONF_ALLOW_CROSSFADE_SAME_ALBUM, False
         )
         if not allow_same_album and self._same_album(queue_item, next_item):
