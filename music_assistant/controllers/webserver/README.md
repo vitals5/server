@@ -44,7 +44,7 @@ The main orchestrator that manages:
 - Serves API documentation (`/api-docs`)
 - Handles image proxy and audio preview endpoints
 
-#### Track previews
+#### Track and radio previews
 
 `music/tracks/preview` retains its `library.read` scope and prefers a provider
 sample. Its hosted fallback starts at zero and lasts up to 30 seconds.
@@ -59,9 +59,16 @@ track. For example, a cue at 1:18 can return the following result.
 {"url":"/preview?token=…","start":78,"duration":30,"track_duration":210}
 ```
 
+`music/radios/live_preview` also requires `Scope.QUEUES_CONTROL` (`queues.control`).
+Pass `provider_instance_id_or_domain`, `item_id`, and optionally `duration`
+(integer seconds, default `600`, clamped to `10–600`). Live previews always start
+at `0` (non-zero offsets are rejected with `InvalidDataError`) and return
+`{"url":"/preview?token=…","is_live":true,"duration":600}`. Responses from
+`/preview` for live radio include the `X-Preview-Live: 1` header.
+
 Fetch the relative URL on the same server to play the AAC window. The
-60-second token fixes the source, start and length. Query parameters cannot
-move it. An invalid start raises `InvalidDataError`. A source that cannot
+60-second token fixes the source, start, length, and media type. Query parameters
+cannot move it. An invalid start raises `InvalidDataError`. A source that cannot
 seek refuses an offset with HTTP 400. Unknown or expired tokens return 404.
 Stop playback and abort the preview fetch before requesting
 `player_queues/flow_transition` to release the provider's stream slot.

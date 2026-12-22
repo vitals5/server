@@ -73,6 +73,10 @@ controllers/streams/
   queue_stream_requests.py - QueueStreamRequests: the open requests for the streams of a queue and what they ended or served to their end, the restart of a stream a player lost, and the hold on a finished stream until the player played it out
   audio.py             - StreamsAudio: the stream details, buffer and decoded source of a queue item, the queue streams with their crossfades, volume normalization, and the output format and DSP of a player
   flow_skip.py         - Session-owned flow log, manual targets and cancellation of an active transition
+  intro.py             - Bounded PCM lookahead and trimming for quiet music intros in a continuous stream
+  drum_beat.py         - Regular kick/snare attack detection for the `drum_beat` intro skip mode
+  outro.py             - Sustained quiet ending detector for early outro crossfades
+  live_transition.py   - Isolated live transition pipeline (dual-stream overlap & single-stream handover) for radio and realtime sources
   source_length.py     - The length an item's audio goes by, and whether a finished stream delivered all of it
   audio_processing.py  - AudioProcessingManager: processing details (normalization, DSP, output quality) reported to clients
   stream_sources.py    - Ranking of the copies of a media item (local file, streaming accounts) in the order they are tried
@@ -113,6 +117,8 @@ controllers/streams/
     structure.py       - Mastered fade-out and coda detection
     vocal.py           - Vocal activity windows and the vocal collision math
     helpers.py         - Shared constants plus energy, beat grid and key helpers
+    dj.py              - FFmpeg graphs, adaptive BPM selection and downbeat bass handoff for fixed-length DJ transitions
+    window.py          - Rebase cached Smart Fades analysis onto the actual media interval for cues and manual skips
 ```
 
 Supporting modules in `helpers/`:
@@ -297,7 +303,7 @@ The flow, single and source routes also serve the parts of an HLS stream, under 
 
 In the flow and single routes `queue_id` names the queue that plays and `player_id` who renders it: the ids of two things, also when a queue plays on its own player. A stream is asked for under the id of a protocol (or a player), and `PlayerController.get_output_protocol` turns that id into the protocol that renders it: its output format, DSP and stream callbacks apply. That is the protocol of the id itself, unless that protocol has another one render its streams (`PlayerProtocol.resolve_output_protocol`): a sync group answers with the protocol of its current leader, and with itself while it has none. A leader that asks for the streams of its group's queue under the player of the group, as a Sonos speaker does, has them rendered by whoever leads the group at that moment.
 
-Whether a queue plays as one continuous stream (flow mode) or one stream per item is decided at every play start by one rule, which `resolve_stream_url` and `get_stream` both apply. The effective playback method of the protocol decides. **Crossfade on skip** selects a continuous stream when the protocol supports it and otherwise leaves the protocol preference in effect. `PlayerProtocol.flow_mode` holds when it is "continuous", and `PlayerProtocol.playback_methods` and `default_playback_method` give what a protocol offers and what it plays without a choice. A radio station or a live source never plays in flow mode.
+Whether a queue plays as one continuous stream (flow mode) or one stream per item is decided at every play start by one rule, which `resolve_stream_url` and `get_stream` both apply. The effective playback method of the protocol decides. **Crossfade on skip** selects a continuous stream when the protocol supports it and otherwise leaves the protocol preference in effect. `PlayerProtocol.flow_mode` holds when it is "continuous", and `PlayerProtocol.playback_methods` and `default_playback_method` give what a protocol offers and what it plays without a choice. A live audio source never plays in flow mode, and a radio station only enters flow mode when `dj_live_transitions` (gated by `dj_mode_enabled`) is enabled.
 
 A flow stream plays in one format from its first track to its end: the sample rate of that track, snapped to a rate the player takes, and its bit depth, or 32-bit float when anything processes the audio (`select_flow_pcm_format`). Later tracks are converted to it, whatever their rate or bit depth. The stream ends early only before a radio station, which the queue controller then plays as a stream of its own. Outside flow mode, every item stream gets a format of its own (`select_pcm_format`).
 

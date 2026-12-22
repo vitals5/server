@@ -949,7 +949,7 @@ the global value.
 | `autoplay_playlist` | global and per queue | none | `autoplay.py`, from the level the mode comes from |
 | `crossfade_enabled` | global | off | `controller.py`, for a queue without a pinned override |
 | `crossfade_mode` | global and per queue | smart crossfade when available, else standard | the Streams Controller |
-| `dj_mode_enabled` | global | off | Enable DJ Mode. Turning it off preserves all DJ preferences, including queue overrides, and restores normal playback. The regular crossfade duration remains independent. |
+| `dj_mode_enabled` | global | off | Enable DJ Mode. Turning it off preserves all DJ preferences, including queue overrides, and restores normal playback. While active, automatic crossfades also apply across tracks from the same album or folder. The regular crossfade duration remains independent. |
 | `dj_transition_preset` | global | `standard` | Use the configured crossfade mode or select a DJ mix for music transitions. Club bass swap introduces the new mids and highs over the full overlap, then trades the bass lines over roughly a third of it. The incoming kick takes over on a downbeat when the Smart Fades grid is available. |
 | `flow_master_limiter` | global | `False` | Limit continuous streams and their crossfades to 95% of full scale. |
 | `dj_intro_skip_mode` | global | `off` | Skip quiet openings or choose `drum_beat` to find four consecutive kick or snare-like attacks at a steady tempo in continuous playback. The scanner checks bass decay and pitch movement or sustained broadband noise to reject rhythmic melodies and clicks. Keep 200 ms before the first hit, or the audible intro if no rhythm is confirmed. |
@@ -957,6 +957,7 @@ the global value.
 | `dj_outro_trim_mode` | global | off | In continuous playback, start a music crossfade after two seconds below -40 or -20 dBFS within the final 25 seconds. Preserve the source duration. |
 | `dj_adaptive_transitions` | global | off | Use cached Smart Fades tempos, including half and double time. Choose bass swap up to 12% apart, echo up to 20%, then quick cut. Missing tempo falls back to the selected preset. |
 | `dj_bpm_sync` | global | off | Match the incoming tempo during an adaptive bass swap for differences up to 6%. |
+| `dj_live_transitions` | global | off | Allow isolated live crossfades between internet radio, realtime streams, and music tracks inside continuous playback (without beat analysis or cue points). |
 | `crossfade_duration` | global | 8 seconds (3-15) | the Streams Controller, for a standard crossfade |
 | `crossfade_on_skip` | global and per queue | off globally, inherited per queue | Select a continuous stream automatically where supported. With Smart Crossfade, manual changes use the beat grid, energy and vocal activity at the actual cut. Missing analysis or less than eight seconds of usable audio falls back to the standard overlap. Play by index with an explicit position preserves that cue and bypasses intro scanning. Player buffering can delay them by several seconds. |
 | `volume_normalization` | global and per queue | on | the Streams Controller |
