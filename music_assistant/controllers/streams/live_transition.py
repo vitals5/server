@@ -108,13 +108,15 @@ def is_endless_live_stream(
     streamdetails: StreamDetails | None,
     media_type: MediaType | None = None,
 ) -> bool:
-    """Return True for unbounded live streams (radio or unknown/non-positive duration)."""
+    """Return True for unbounded live streams (radio or realtime without duration)."""
     if media_type == MediaType.RADIO:
         return True
     if streamdetails is None:
         return False
     if getattr(streamdetails, "media_type", None) == MediaType.RADIO:
         return True
+    if not getattr(streamdetails, "is_realtime", False):
+        return False
     duration = getattr(streamdetails, "duration", None)
     return duration is None or not math.isfinite(duration) or duration <= 0
 
@@ -126,7 +128,12 @@ def is_live_source(
     """Classify radio stations, realtime streams, and unknown-length streams as live."""
     if is_endless_live_stream(streamdetails, media_type):
         return True
-    return bool(streamdetails is not None and getattr(streamdetails, "is_realtime", False))
+    if streamdetails is None:
+        return False
+    if getattr(streamdetails, "is_realtime", False):
+        return True
+    duration = getattr(streamdetails, "duration", None)
+    return duration is None or not math.isfinite(duration) or duration <= 0
 
 
 def is_single_stream_only(
