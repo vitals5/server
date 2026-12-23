@@ -151,6 +151,7 @@ class SmartFadesMixer:
                 fade_out_bytes_len=len(fade_out_data),
                 fade_in_bytes_len=fade_in_bytes_len,
                 pcm_format=pcm_format,
+                cue_position=cue_position,
             )
         if smart_fade is None:
             smart_fade = await self._build_standard_crossfade(
@@ -320,6 +321,7 @@ class SmartFadesMixer:
         fade_out_bytes_len: int,
         fade_in_bytes_len: int,
         pcm_format: AudioFormat,
+        cue_position: float = 0.0,
     ) -> tuple[SmartFade | None, AudioAnalysisData | None]:
         """
         Attempt to build a SmartCrossFade and retain outgoing analysis for fallback.
@@ -349,12 +351,31 @@ class SmartFadesMixer:
             )
             return None, fade_out_analysis
         try:
+            if cue_position > 0:
+                fade_in_analysis = analysis_window(
+                    fade_in_analysis, cue_position, fade_in_analysis.duration or 0
+                )
+                if (
+                    not fade_in_analysis.beats
+                    or fade_in_analysis.beats[0] >= fade_in_bytes_len / pcm_format.pcm_sample_size
+                ):
+                    self.logger.debug(
+                        "Smart crossfade not applicable: no beat grid after intro/cue offset"
+                    )
+                    return None, fade_out_analysis
             smart_fade = SmartCrossFade(
                 logger=self.logger,
                 fade_out_analysis=fade_out_analysis,
                 fade_in_analysis=fade_in_analysis,
             )
-            smart_fade.build(fade_out_bytes_len, fade_in_bytes_len, pcm_format)
+            smart_fade.build(
+                fade_out_bytes_len,
+                fade_in_bytes_len,
+                pcm_format,
+                preserve_entry=bool(cue_position),
+            )
+            if smart_fade.timing_info.crossfade_duration <= 0:
+                raise SmartFadeNotApplicable("Incoming entry falls outside the available head")  # noqa: TRY301
         except SmartFadeNotApplicable as e:
             self.logger.debug("Smart crossfade not applicable: %s - using standard crossfade", e)
             return None, fade_out_analysis

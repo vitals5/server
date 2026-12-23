@@ -23,6 +23,7 @@ from music_assistant.constants import (
     CONF_FLOW_MASTER_LIMITER,
 )
 from music_assistant.controllers.streams import StreamsController
+from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.constants import flow_limiter_enabled
 from music_assistant.controllers.streams.intro import intro_scan_for
 from music_assistant.controllers.streams.outro import outro_detector
@@ -32,6 +33,7 @@ from music_assistant.controllers.streams.smart_fades.fades import (
     SmartFade,
     StandardCrossFade,
 )
+from music_assistant.controllers.streams.smart_fades.mixer import SmartFadesMixer
 from tests.controllers.streams.smart_fades.test_skip import track
 from tests.controllers.streams.transition_rig import (
     SAMPLE_SIZE,
@@ -42,8 +44,6 @@ from tests.controllers.streams.transition_rig import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Iterator
-
-    from music_assistant.controllers.streams.audio import StreamsAudio
 
 
 def _dj_mode_setup(
@@ -275,12 +275,117 @@ async def test_master_bypasses_saved_dj_preferences(regular: CrossfadeMode) -> N
     )
 
 
-@pytest.mark.parametrize("policy", ["smart", "club_bass_swap", "adaptive", "quick_cut", "echo_out"])
+async def test_dj_mode_standard_preset_uses_standard_crossfade() -> None:
+    """DJ Mode without Adaptive Crossfade uses deterministic StandardCrossFade."""
+    mass = MagicMock()
+    settings: dict[str, Any] = {
+        CONF_DJ_MODE_ENABLED: True,
+        CONF_DJ_ADAPTIVE_TRANSITIONS: False,
+        CONF_DJ_TRANSITION_PRESET: "standard",
+    }
+    mass.config.get_raw_core_config_value.side_effect = lambda _, key, default: settings.get(
+        key, default
+    )
+    mass.config.get_effective_player_queue_config_value.return_value = CrossfadeMode.SMART_CROSSFADE
+    queue = MagicMock(crossfade_enabled=True)
+    mass.streams.mass = mass
+    mass.streams.smart_fades_available = True
+
+    assert (
+        StreamsController.get_crossfade_mode(mass.streams, queue)
+        == CrossfadeMode.STANDARD_CROSSFADE
+    )
+
+    settings[CONF_DJ_ADAPTIVE_TRANSITIONS] = True
+    assert (
+        StreamsController.get_crossfade_mode(mass.streams, queue) == CrossfadeMode.SMART_CROSSFADE
+    )
+
+    settings[CONF_DJ_ADAPTIVE_TRANSITIONS] = False
+    settings[CONF_DJ_MODE_ENABLED] = False
+    assert (
+        StreamsController.get_crossfade_mode(mass.streams, queue) == CrossfadeMode.SMART_CROSSFADE
+    )
+
+
+async def test_smart_crossfade_rebases_cue_position_and_falls_back() -> None:
+    """_build_smart_crossfade rebases incoming analysis by cue_position and preserves entry."""
+    streams = MagicMock()
+    streams.logger = MagicMock()
+    streams.mass.config.get_raw_core_config_value.return_value = False
+    out_row = track()
+    out_row.rms_energy = [0.6] * 1800
+    in_row = track(0.25)
+    streams.audio_analysis.get_audio_analysis = AsyncMock(side_effect=[out_row, in_row])
+    mixer = SmartFadesMixer(streams)
+    fade = await mixer.build(
+        fade_in_streamdetails=MagicMock(item_id="b", provider="p"),
+        fade_out_streamdetails=MagicMock(item_id="a", provider="p"),
+        pcm_format=TEST_PCM_FORMAT,
+        standard_crossfade_duration=8,
+        mode=CrossfadeMode.SMART_CROSSFADE,
+        fade_out_data=bytes(20 * SAMPLE_SIZE),
+        fade_in_bytes_len=20 * SAMPLE_SIZE,
+        preset="standard",
+        cue_position=31.0,
+    )
+    assert isinstance(fade, SmartCrossFade)
+    assert fade.timing_info.fadein_trimmed_duration == 0
+    assert fade.fade_in_analysis.downbeats
+    assert fade.fade_in_analysis.downbeats[0] == 1.25
+
+    # When cue_position leaves no beat grid in the available head, degrade cleanly to standard.
+    in_no_beats = track(0.25)
+    in_no_beats.duration = 40.0
+    in_no_beats.beats = [5.0, 6.0]
+    in_no_beats.downbeats = [5.0]
+    streams.audio_analysis.get_audio_analysis = AsyncMock(side_effect=[out_row, in_no_beats])
+    fallback = await mixer.build(
+        fade_in_streamdetails=MagicMock(item_id="b", provider="p"),
+        fade_out_streamdetails=MagicMock(item_id="a", provider="p"),
+        pcm_format=TEST_PCM_FORMAT,
+        standard_crossfade_duration=8,
+        mode=CrossfadeMode.SMART_CROSSFADE,
+        fade_out_data=bytes(20 * SAMPLE_SIZE),
+        fade_in_bytes_len=20 * SAMPLE_SIZE,
+        preset="standard",
+        cue_position=31.0,
+    )
+    assert isinstance(fallback, StandardCrossFade)
+
+
+async def test_fade_source_pending_waits_when_buffer_is_invalid() -> None:
+    """An invalidated buffer with ready set must wait for the replacement preparation."""
+    mass = MagicMock()
+    audio = StreamsAudio(cast("Any", mass))
+    ready_event = MagicMock()
+    ready_event.is_set.return_value = True
+    stale_buffer = MagicMock(has_error=False, ready=ready_event)
+    stale_buffer.is_valid.return_value = False
+    item = cast("Any", SimpleNamespace(streamdetails=SimpleNamespace(buffer=stale_buffer)))
+    running_prep = MagicMock()
+    running_prep.done.return_value = False
+    assert audio._fade_source_pending(item, running_prep) is True
+
+    done_prep = MagicMock()
+    done_prep.done.return_value = True
+    assert audio._fade_source_pending(item, done_prep) is False
+
+    stale_buffer.is_valid.return_value = True
+    assert audio._fade_source_pending(item, running_prep) is False
+
+    ready_event.is_set.return_value = False
+    assert audio._fade_source_pending(item, running_prep) is True
+
+
+@pytest.mark.parametrize(
+    "policy", ["standard", "club_bass_swap", "adaptive", "quick_cut", "echo_out"]
+)
 @pytest.mark.parametrize("transition_only", [False, True])
 async def test_cue_point_disables_intro_skip(  # noqa: PLR0915 - full stream and clock assertions
     monkeypatch: pytest.MonkeyPatch, policy: str, *, transition_only: bool
 ) -> None:
-    """Render the cue from B with native planning, DJ graphs, tempo matching and limiting."""
+    """Render the cue from B with deterministic standard/DJ graphs, tempo matching and limiting."""
     audio, queue, mass, first, target = _dj_mode_setup(monkeypatch, manual=True)
     settings = {
         CONF_DJ_MODE_ENABLED: True,
@@ -288,7 +393,7 @@ async def test_cue_point_disables_intro_skip(  # noqa: PLR0915 - full stream and
         CONF_DJ_ADAPTIVE_TRANSITIONS: policy == "adaptive",
         CONF_DJ_BPM_SYNC: True,
         CONF_DJ_INTRO_SKIP_MODE: "drum_beat",
-        CONF_DJ_TRANSITION_PRESET: "standard" if policy in ("smart", "adaptive") else policy,
+        CONF_DJ_TRANSITION_PRESET: "standard" if policy in ("standard", "adaptive") else policy,
         CONF_FLOW_MASTER_LIMITER: True,
     }
     mass.config.get_raw_core_config_value.side_effect = lambda _core, key, default: settings.get(
@@ -347,11 +452,10 @@ async def test_cue_point_disables_intro_skip(  # noqa: PLR0915 - full stream and
     assert len(plans) == 1
     fade = plans[0]
     assert fade.master_limiter
-    if policy == "smart":
-        assert isinstance(fade, SmartCrossFade)
-        assert fade.timing_info.fadein_trimmed_duration == 0
-        assert fade.fade_in_analysis.downbeats
-        assert fade.fade_in_analysis.downbeats[0] == 1.25
+    if policy == "standard":
+        assert isinstance(fade, StandardCrossFade)
+        assert fade.preset == "standard"
+        assert fade.timing_info.crossfade_duration == pytest.approx(8.0)
     else:
         assert isinstance(fade, StandardCrossFade)
         assert fade.preset == ("club_bass_swap" if policy == "adaptive" else policy)

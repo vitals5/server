@@ -5649,10 +5649,9 @@ class StreamsAudio:
         # read the details on every call: a capacity reselection replaces them
         streamdetails = queue_item.streamdetails
         audio_buffer = cast("AudioBuffer | None", streamdetails.buffer if streamdetails else None)
-        if audio_buffer is not None:
+        if audio_buffer is not None and audio_buffer.is_valid():
             return not audio_buffer.has_error and not audio_buffer.ready.is_set()
-        # the buffer is attached once the preparation has its source; a preparation
-        # that is over without one has given up
+        # the buffer is missing or stale/invalid while a fresh preparation replaces it
         return preparation is not None and not preparation.done()
 
     async def _play_tail_out(

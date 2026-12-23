@@ -437,8 +437,11 @@ class StreamsController(CoreController):
                 if self.smart_fades_available
                 else CrossfadeMode.STANDARD_CROSSFADE
             )
-        if transition_preset(self.mass) != "standard":
-            # Use a fixed overlap, independent of beat analysis.
+        if dj_mode_enabled(self.mass):
+            # In DJ Mode without Adaptive Crossfade, always use deterministic
+            # StandardCrossFade with the configured crossfade_duration and preset
+            # (including "standard") instead of falling back to Smart Fades'
+            # vocal-handoff overrides (0.4-1.0s).
             return CrossfadeMode.STANDARD_CROSSFADE
         # default to smart when this server can use it, else standard
         default_mode = (
