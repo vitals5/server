@@ -583,17 +583,25 @@ class StreamsController(CoreController):
                 item.queue_id != queue_id
                 or item.media_type != MediaType.TRACK
                 or details is None
-                or not (details.duration or item.duration)
                 or details.tail_overlap is not None
                 or details.stream_error
             ):
                 return False
+            is_local_file = (
+                getattr(details, "stream_type", None) == StreamType.LOCAL_FILE
+                and not details.is_realtime
+            )
+            length = details.duration or item.duration
+            if (not is_local_file or seek_position > 0) and not length:
+                return False
             if (transition_only or seek_position) and details.is_realtime:
                 return False
-            if transition_only:
-                length = details.duration or item.duration
-                if length is None or length <= 0 or not isfinite(length):
-                    return False
+            if (
+                transition_only
+                and (not is_local_file or seek_position > 0)
+                and (length is None or length <= 0 or not isfinite(length))
+            ):
+                return False
         if seek_position and not cue_allowed(next_item, seek_position):
             return False
         quick_cut = not adaptive_enabled(self.mass) and transition_preset(self.mass) == "quick_cut"

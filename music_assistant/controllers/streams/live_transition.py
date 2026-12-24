@@ -13,7 +13,7 @@ from contextlib import aclosing, suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from music_assistant_models.enums import MediaType
+from music_assistant_models.enums import MediaType, StreamType
 
 from music_assistant.constants import CONF_DJ_LIVE_TRANSITIONS, CONF_PLAYER_QUEUES
 from music_assistant.controllers.streams.constants import FLOW_MASTER_LIMITER
@@ -136,6 +136,13 @@ def is_live_source(
         return False
     if getattr(streamdetails, "is_realtime", False):
         return True
+    effective_media_type = media_type or getattr(streamdetails, "media_type", None)
+    if (
+        effective_media_type == MediaType.TRACK
+        and getattr(streamdetails, "stream_type", None) == StreamType.LOCAL_FILE
+    ):
+        # Local files on disk are finite even if duration metadata is missing (e.g. VBR MP3).
+        return False
     duration = getattr(streamdetails, "duration", None)
     return duration is None or not math.isfinite(duration) or duration <= 0
 

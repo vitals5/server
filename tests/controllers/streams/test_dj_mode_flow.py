@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
-from music_assistant_models.enums import CrossfadeMode
+from music_assistant_models.enums import CrossfadeMode, MediaType, StreamType
 from music_assistant_models.errors import QueueEmpty
 
 from music_assistant.constants import (
@@ -23,9 +23,16 @@ from music_assistant.constants import (
     CONF_FLOW_MASTER_LIMITER,
 )
 from music_assistant.controllers.streams import StreamsController
-from music_assistant.controllers.streams.audio import StreamsAudio
+from music_assistant.controllers.streams.audio import (
+    STANDARD_CROSSFADE_SILENCE_HEADROOM,
+    StreamsAudio,
+    held_tail_seconds,
+    tail_hold_target,
+)
 from music_assistant.controllers.streams.constants import flow_limiter_enabled
+from music_assistant.controllers.streams.flow_skip import FlowLog
 from music_assistant.controllers.streams.intro import intro_scan_for
+from music_assistant.controllers.streams.live_transition import is_live_source
 from music_assistant.controllers.streams.outro import outro_detector
 from music_assistant.controllers.streams.smart_fades.dj import adaptive_enabled, transition_preset
 from music_assistant.controllers.streams.smart_fades.fades import (
@@ -39,6 +46,7 @@ from tests.controllers.streams.transition_rig import (
     SAMPLE_SIZE,
     TEST_PCM_FORMAT,
     flow_queue_item,
+    install_lossless_mixer,
     two_track_flow_audio,
 )
 
@@ -473,3 +481,165 @@ async def test_cue_point_disables_intro_skip(  # noqa: PLR0915 - full stream and
     assert (len(output) + sent) / SAMPLE_SIZE == pytest.approx(
         log[0].seconds_streamed + log[1].seconds_streamed, abs=0.002
     )
+
+
+async def test_dj_standard_crossfade_holds_silence_headroom() -> None:
+    """DJ Mode holds extra tail headroom so gentle fade-outs keep their full 8s crossfade."""
+    assert held_tail_seconds(None, CrossfadeMode.STANDARD_CROSSFADE, 8, 200.0) == pytest.approx(8.0)
+    assert held_tail_seconds(
+        None,
+        CrossfadeMode.STANDARD_CROSSFADE,
+        8,
+        200.0,
+        silence_headroom=STANDARD_CROSSFADE_SILENCE_HEADROOM,
+    ) == pytest.approx(18.0)
+    # Still capped by half the item duration for short tracks.
+    assert held_tail_seconds(
+        None,
+        CrossfadeMode.STANDARD_CROSSFADE,
+        8,
+        20.0,
+        silence_headroom=STANDARD_CROSSFADE_SILENCE_HEADROOM,
+    ) == pytest.approx(10.0)
+
+    # Even when the last 6s of an 18s held tail fade below -34 dBFS, the remaining 12s
+    # keeps the full 8s StandardCrossFade overlap intact.
+    streams = MagicMock()
+    streams.logger = MagicMock()
+    mixer = SmartFadesMixer(streams)
+    loud_tail = np.repeat(
+        (16000 * np.sin(np.arange(12 * 8000) * np.pi / 8)).astype("<i2"), 2
+    ).tobytes()
+    quiet_fade = np.repeat(
+        (100 * np.sin(np.arange(6 * 8000) * np.pi / 8)).astype("<i2"), 2
+    ).tobytes()
+    fade = await mixer._build_standard_crossfade(
+        fade_out_data=loud_tail + quiet_fade,
+        fade_in_bytes_len=20 * SAMPLE_SIZE,
+        pcm_format=TEST_PCM_FORMAT,
+        standard_crossfade_duration=8,
+    )
+    assert fade.timing_info.crossfade_duration == pytest.approx(8.0, abs=0.1)
+
+
+async def test_buffered_crossfade_checks_validity_at_cue_seek_position() -> None:
+    """Buffers started at cue > 60s must pass seek_position_ms to is_valid()."""
+    mass = MagicMock()
+    audio = StreamsAudio(cast("Any", mass))
+    ready_event = MagicMock()
+    ready_event.is_set.return_value = True
+    buf = MagicMock(has_error=False, eof=False, ready=ready_event, duration_available=30.0)
+    buf.is_valid.side_effect = lambda seek_ms=0: seek_ms >= 75000
+    streamdetails = SimpleNamespace(
+        uri="file:///music/song.mp3",
+        buffer=buf,
+        duration=200.0,
+        seek_position=75.0,
+    )
+    item = cast("Any", SimpleNamespace(streamdetails=streamdetails))
+    assert audio._fade_source_pending(item, None) is False
+    mode, window = audio._select_buffered_crossfade(
+        cast("Any", streamdetails),
+        CrossfadeMode.STANDARD_CROSSFADE,
+        8,
+        fade_out_seconds=8.0,
+        manual_skip=True,
+    )
+    assert mode == CrossfadeMode.STANDARD_CROSSFADE
+    assert window == pytest.approx(8.0)
+
+
+async def test_local_file_without_duration_is_not_live_and_can_skip() -> None:
+    """Local MP3 files lacking duration metadata are finite and mixable at seek_position=0."""
+    local_item = flow_queue_item("loc1", "Local VBR", duration=0)
+    local_item.uri = "file:///music/local_vbr.mp3"
+    local_item.duration = None
+    local_item.streamdetails.media_type = MediaType.TRACK
+    local_item.streamdetails.stream_type = StreamType.LOCAL_FILE
+    local_item.streamdetails.is_realtime = False
+    local_item.streamdetails.duration = None
+    assert is_live_source(local_item.streamdetails, local_item.media_type) is False
+
+    cur = flow_queue_item("cur1", "Current Track", duration=200)
+    cur.uri = "file:///music/current.mp3"
+    cur.streamdetails.media_type = MediaType.TRACK
+    cur.streamdetails.stream_type = StreamType.LOCAL_FILE
+    mass = MagicMock()
+    mass.config.get_raw_core_config_value.side_effect = lambda _c, key, default: {
+        CONF_DJ_MODE_ENABLED: True,
+        CONF_CROSSFADE_DURATION: 8,
+    }.get(key, default)
+    mass.streams.mass = mass
+    mass.streams.get_crossfade_mode.return_value = CrossfadeMode.STANDARD_CROSSFADE
+    data = MagicMock()
+    data.session_id = "s1"
+    data.queue.queue_id = "queue-1"
+    log = FlowLog("s1")
+    log.running = True
+    log.current = cast("Any", cur)
+    data.flow_mode_stream_log = log
+    mass.player_queues.queue_data_or_none.return_value = data
+
+    assert (
+        await StreamsController.trigger_flow_skip(
+            mass.streams, "queue-1", cast("Any", local_item), seek_position=0, transition_only=True
+        )
+        is True
+    )
+    assert (
+        await StreamsController.trigger_flow_skip(
+            mass.streams, "queue-1", cast("Any", local_item), seek_position=10, transition_only=True
+        )
+        is False
+    )
+
+
+async def test_tail_hold_target_uses_fallback_buffer_when_detached() -> None:
+    """Detaching streamdetails.buffer mid-track must not drop held tail if source_buffer hit EOF."""
+    detached = SimpleNamespace(eof=True, has_error=False)
+    item = cast("Any", SimpleNamespace(streamdetails=SimpleNamespace(buffer=None)))
+    assert tail_hold_target(item, 64000, 4) == 0
+    assert tail_hold_target(item, 64000, 4, fallback_buffer=cast("Any", detached)) == 64000
+
+
+async def test_dj_natural_transition_prepares_missing_incoming_buffer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In DJ Mode, a natural transition prepares incoming audio even if prepare_next returns None."""
+    audio, queue, mass, first, target = _dj_mode_setup(monkeypatch, manual=False)
+    settings = {
+        CONF_DJ_MODE_ENABLED: True,
+        CONF_CROSSFADE_DURATION: 8,
+        CONF_DJ_TRANSITION_PRESET: "standard",
+        CONF_DJ_INTRO_SKIP_MODE: "off",
+        CONF_FLOW_MASTER_LIMITER: False,
+    }
+    mass.config.get_raw_core_config_value.side_effect = lambda _core, key, default: settings.get(
+        key, default
+    )
+    mass.player_queues.prepare_next_audio_buffer.return_value = None
+    target_buffer = target.streamdetails.buffer
+    target.streamdetails.buffer = None
+    prepared_calls: list[str] = []
+
+    async def _fake_get_buf(item: SimpleNamespace, **_kwargs: Any) -> Any:
+        prepared_calls.append(item.queue_item_id)
+        item.streamdetails.buffer = target_buffer
+        return target_buffer
+
+    monkeypatch.setattr(audio, "get_audio_buffer", _fake_get_buf)
+    install_lossless_mixer(monkeypatch, audio)
+    tone = np.repeat((16000 * np.sin(np.arange(8000) * np.pi / 8)).astype("<i2"), 2).tobytes()
+
+    async def items(_item: SimpleNamespace, **_kwargs: Any) -> AsyncGenerator[bytes]:
+        for _ in range(30):
+            yield tone
+
+    monkeypatch.setattr(audio, "get_queue_item_stream", items)
+    stream = audio.get_queue_flow_stream(cast("Any", queue), cast("Any", first), TEST_PCM_FORMAT)
+    _ = b"".join([part async for part in stream])
+    assert prepared_calls == ["b"]
+    assert target.streamdetails.buffer is target_buffer
+    log = mass.player_queues.queue_data.return_value.flow_mode_stream_log
+    assert len(log) == 2
+    assert log[1].seek_position > 0

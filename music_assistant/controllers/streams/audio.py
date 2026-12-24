@@ -18,7 +18,7 @@ from collections.abc import AsyncGenerator, Callable, Iterable, Iterator, Sequen
 from contextlib import aclosing, nullcontext, suppress
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Final, Protocol, cast
 from weakref import WeakValueDictionary
 
 import aiofiles
@@ -405,7 +405,24 @@ def overlay_mixed_in(queue: PlayerQueue, queue_item: QueueItem, *, flow_mode: bo
     return flow_mode or queue_item.media_type == MediaType.RADIO
 
 
-def tail_hold_target(queue_item: QueueItem, max_bytes: int, frame_size: int) -> int:
+STANDARD_CROSSFADE_SILENCE_HEADROOM: Final[int] = 10
+
+
+def _buffer_is_valid_for(audio_buffer: AudioBuffer, streamdetails: StreamDetails) -> bool:
+    """Return whether the buffer holds valid audio at the item's seek position."""
+    seek_position_ms = round(float(getattr(streamdetails, "seek_position", 0) or 0) * 1000)
+    return (
+        audio_buffer.is_valid(seek_position_ms) if seek_position_ms > 0 else audio_buffer.is_valid()
+    )
+
+
+def tail_hold_target(
+    queue_item: QueueItem,
+    max_bytes: int,
+    frame_size: int,
+    *,
+    fallback_buffer: AudioBuffer | None = None,
+) -> int:
     """
     Return how many bytes of tail may be held back for a fade right now.
 
@@ -415,9 +432,12 @@ def tail_hold_target(queue_item: QueueItem, max_bytes: int, frame_size: int) -> 
     :param queue_item: The item being streamed.
     :param max_bytes: The full fade-out window (the cap).
     :param frame_size: PCM frame size the target is aligned down to.
+    :param fallback_buffer: Buffer previously attached to this item if detached mid-stream.
     """
     streamdetails = queue_item.streamdetails
-    audio_buffer = cast("AudioBuffer | None", streamdetails.buffer) if streamdetails else None
+    audio_buffer = (
+        cast("AudioBuffer | None", streamdetails.buffer) if streamdetails else None
+    ) or fallback_buffer
     if audio_buffer is None or not audio_buffer.eof:
         return 0
     if audio_buffer.has_error:
@@ -485,6 +505,8 @@ def held_tail_seconds(
     crossfade_mode: CrossfadeMode,
     standard_crossfade_duration: float,
     item_duration: float | None,
+    *,
+    silence_headroom: float = 0.0,
 ) -> float:
     """
     Return how many seconds of an item's tail to hold back for the fade into the next item.
@@ -496,6 +518,8 @@ def held_tail_seconds(
     :param crossfade_mode: The mode of the fade out of the item.
     :param standard_crossfade_duration: The configured standard crossfade duration.
     :param item_duration: The duration of the item, if known.
+    :param silence_headroom: Extra seconds held back for trailing-silence trimming in
+        standard crossfades so gentle fade-outs keep their full overlap window.
     """
     if tail_overlap is not None:
         # a declared overlap is held back exactly
@@ -503,6 +527,8 @@ def held_tail_seconds(
             return 0
         return tail_overlap.duration
     window = fade_window_seconds(crossfade_mode, standard_crossfade_duration)
+    if silence_headroom > 0 and crossfade_mode == CrossfadeMode.STANDARD_CROSSFADE:
+        window = min(window + silence_headroom, SMART_CROSSFADE_DURATION)
     window = min(window, int(item_duration / 2) if item_duration else window)
     # skip crossfade if buffer would be too small to be meaningful
     if window < MIN_CROSSFADE_DURATION:
@@ -743,7 +769,7 @@ class _IncomingFadePrefetcher:
             or not streamdetails.duration
             or (audio_buffer := cast("AudioBuffer | None", streamdetails.buffer)) is None
             or audio_buffer.has_error
-            or not audio_buffer.is_valid()
+            or not _buffer_is_valid_for(audio_buffer, streamdetails)
         ):
             return
         overlap: float
@@ -2181,7 +2207,13 @@ class StreamsAudio:
             crossfade_buffer_duration = 0
         else:
             crossfade_buffer_duration = held_tail_seconds(
-                tail_overlap, crossfade_mode, standard_crossfade_duration, streamdetails.duration
+                tail_overlap,
+                crossfade_mode,
+                standard_crossfade_duration,
+                streamdetails.duration,
+                silence_headroom=(
+                    STANDARD_CROSSFADE_SILENCE_HEADROOM if dj_mode_enabled(self.mass) else 0.0
+                ),
             )
         frame_size = pcm_frame_size(pcm_format)
         crossfade_buffer_size = frame_aligned_pcm_size(crossfade_buffer_duration, pcm_format)
@@ -2266,7 +2298,12 @@ class StreamsAudio:
                     source_buffer = queue_item.streamdetails.buffer
                 tail_window.extend(chunk)
                 del chunk
-                hold_target = tail_hold_target(queue_item, crossfade_buffer_size, frame_size)
+                hold_target = tail_hold_target(
+                    queue_item,
+                    crossfade_buffer_size,
+                    frame_size,
+                    fallback_buffer=source_buffer,
+                )
                 if len(tail_window) <= hold_target:
                     await asyncio.sleep(0)
                     continue
@@ -2811,6 +2848,11 @@ class StreamsAudio:
                             item_crossfade_mode,
                             standard_crossfade_duration,
                             queue_track.streamdetails.duration,
+                            silence_headroom=(
+                                STANDARD_CROSSFADE_SILENCE_HEADROOM
+                                if dj_mode_enabled(self.mass)
+                                else 0.0
+                            ),
                         )
                     )
                     crossfade_buffer_size = frame_aligned_pcm_size(
@@ -2968,6 +3010,11 @@ class StreamsAudio:
                             item_crossfade_mode,
                             standard_crossfade_duration,
                             queue_track.streamdetails.duration,
+                            silence_headroom=(
+                                STANDARD_CROSSFADE_SILENCE_HEADROOM
+                                if dj_mode_enabled(self.mass)
+                                else 0.0
+                            ),
                         )
                     )
                     crossfade_buffer_size = frame_aligned_pcm_size(
@@ -3029,6 +3076,47 @@ class StreamsAudio:
                                     if last_queue_track is not None and manual_target is None
                                     else None
                                 )
+                                direct_prep: asyncio.Task[None] | None = None
+                                if (
+                                    dj_mode_enabled(self.mass)
+                                    and manual_target is None
+                                    and preparation is None
+                                    and not queue_track.streamdetails.is_realtime
+                                ):
+                                    existing_buf = cast(
+                                        "AudioBuffer | None", queue_track.streamdetails.buffer
+                                    )
+                                    if (
+                                        existing_buf is None
+                                        or existing_buf.has_error
+                                        or not _buffer_is_valid_for(
+                                            existing_buf, queue_track.streamdetails
+                                        )
+                                    ):
+                                        target_track = queue_track
+                                        target_seek_ms = round(raw_seek_position * 1000)
+
+                                        async def _prepare_incoming(
+                                            item: QueueItem = target_track,
+                                            seek_ms: int = target_seek_ms,
+                                        ) -> None:
+                                            try:
+                                                await self.get_audio_buffer(
+                                                    item,
+                                                    seek_position_ms=seek_ms,
+                                                    reason="prepare_next",
+                                                    allow_provider_match=False,
+                                                    take_over_slots=False,
+                                                )
+                                            except MusicAssistantError as err:
+                                                self.logger.debug(
+                                                    "Direct incoming preparation failed for %s: %s",
+                                                    item.name,
+                                                    err,
+                                                )
+
+                                        direct_prep = asyncio.create_task(_prepare_incoming())
+                                        preparation = direct_prep
                                 played_out = 0
                                 async with aclosing(
                                     self._play_tail_out(
@@ -3037,6 +3125,10 @@ class StreamsAudio:
                                 ) as tail_play_out:
                                     async for pcm_slice in tail_play_out:
                                         if _superseded():
+                                            if direct_prep is not None and not direct_prep.done():
+                                                direct_prep.cancel()
+                                                with suppress(asyncio.CancelledError):
+                                                    await direct_prep
                                             return
                                         yield pcm_slice
                                         played_out += len(pcm_slice)
@@ -3386,7 +3478,12 @@ class StreamsAudio:
                         crossfade_buffer.extend(chunk)
                         del chunk
                         hold_target = (
-                            tail_hold_target(queue_track, crossfade_buffer_size, frame_size)
+                            tail_hold_target(
+                                queue_track,
+                                crossfade_buffer_size,
+                                frame_size,
+                                fallback_buffer=source_buffer,
+                            )
                             if holding_back
                             else 0
                         )
@@ -5649,8 +5746,9 @@ class StreamsAudio:
         # read the details on every call: a capacity reselection replaces them
         streamdetails = queue_item.streamdetails
         audio_buffer = cast("AudioBuffer | None", streamdetails.buffer if streamdetails else None)
-        if audio_buffer is not None and audio_buffer.is_valid():
-            return not audio_buffer.has_error and not audio_buffer.ready.is_set()
+        if audio_buffer is not None and streamdetails is not None:
+            if _buffer_is_valid_for(audio_buffer, streamdetails):
+                return not audio_buffer.has_error and not audio_buffer.ready.is_set()
         # the buffer is missing or stale/invalid while a fresh preparation replaces it
         return preparation is not None and not preparation.done()
 
@@ -5679,6 +5777,11 @@ class StreamsAudio:
         started = loop.time()
         played = 0
         while played < len(tail) and self._fade_source_pending(queue_item, preparation):
+            if played == 0:
+                # give an immediately-ready local buffer task one tick before slicing tail audio
+                await asyncio.sleep(0)
+                if not self._fade_source_pending(queue_item, preparation):
+                    break
             if (delay := started + played / pcm_format.pcm_sample_size - loop.time()) > 0:
                 # a player still in its opening burst reads as fast as it is served:
                 # hold each slice until playback is due to reach it
@@ -5806,7 +5909,7 @@ class StreamsAudio:
             reason = "no prepared audio"
         elif audio_buffer.has_error:
             reason = "its audio failed"
-        elif not audio_buffer.is_valid():
+        elif not _buffer_is_valid_for(audio_buffer, streamdetails):
             reason = "its audio is no longer valid"
         elif not audio_buffer.ready.is_set():
             reason = "its audio is not ready yet"

@@ -22,6 +22,7 @@ from music_assistant.providers.bose_soundtouch.client.schema.models import (
     NowPlaying,
     Source,
     Sources,
+    Volume,
 )
 from music_assistant.providers.bose_soundtouch.helpers import extract_skip_error
 from music_assistant.providers.bose_soundtouch.player import BoseSoundTouchPlayer
@@ -266,3 +267,64 @@ async def test_stop_uses_key_for_native_source(monkeypatch: pytest.MonkeyPatch) 
 
     client.press_key.assert_awaited_once_with(Key.STOP)
     avt.stop.assert_not_awaited()
+
+
+async def test_refresh_volume_prefers_target_and_preserves_on_none() -> None:
+    """Prefer target_volume while ramping, fall back to actual, never wipe to None."""
+    _, protocol, _, client = _streaming_protocol()
+    client.get_volume = AsyncMock(
+        return_value=Volume(target_volume=40, actual_volume=33, mute_enabled=False)
+    )
+    await protocol._refresh_volume()
+    assert protocol._attr_volume_level == 40
+    assert protocol._attr_volume_muted is False
+
+    client.get_volume = AsyncMock(
+        return_value=Volume(target_volume=None, actual_volume=28, mute_enabled=True)
+    )
+    await protocol._refresh_volume()
+    assert protocol._attr_volume_level == 28
+    assert protocol._attr_volume_muted is True
+
+    client.get_volume = AsyncMock(
+        return_value=Volume(target_volume=None, actual_volume=None, mute_enabled=None)
+    )
+    await protocol._refresh_volume()
+    assert protocol._attr_volume_level == 28
+    assert protocol._attr_volume_muted is True
+
+
+async def test_volume_updated_coalesced_while_lock_held() -> None:
+    """A volumeUpdated message arriving during poll/play is deferred, never dropped."""
+    _, protocol, _, client = _streaming_protocol()
+    client.get_volume = AsyncMock(
+        return_value=Volume(target_volume=55, actual_volume=55, mute_enabled=False)
+    )
+    client.get_now_playing = AsyncMock(return_value=_now_playing(PlayStatus.PLAY_STATE))
+    client.get_zone = AsyncMock(return_value=MagicMock(members=[]))
+
+    async with protocol._update_lock:
+        await protocol._handle_update_message('<volumeUpdated deviceID="AABB" />')
+        assert protocol._volume_refresh_pending is True
+
+    await protocol.poll()
+    assert protocol._volume_refresh_pending is False
+    assert protocol._attr_volume_level == 55
+    assert client.get_volume.await_count == 1
+
+    # A volumeUpdated arriving mid-refresh triggers one more fetch before lock release.
+    calls = 0
+
+    async def _get_volume_with_push() -> Volume:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await protocol._handle_update_message('<volumeUpdated deviceID="AABB" />')
+            return Volume(target_volume=33, actual_volume=30, mute_enabled=False)
+        return Volume(target_volume=62, actual_volume=62, mute_enabled=False)
+
+    client.get_volume = AsyncMock(side_effect=_get_volume_with_push)
+    await protocol._handle_update_message('<volumeUpdated deviceID="AABB" />')
+    assert protocol._volume_refresh_pending is False
+    assert protocol._attr_volume_level == 62
+    assert calls == 2

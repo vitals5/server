@@ -92,6 +92,7 @@ class BoseSoundTouchPlayer(PlayerProtocol):
 
         self._supported_player_options: set[PlayerOptionKeys] = set()
         self._skip_forwarded_at = 0.0
+        self._volume_refresh_pending = False
 
     async def setup(self, info: Info) -> None:
         """Fetch the initial state of the speaker."""
@@ -159,6 +160,8 @@ class BoseSoundTouchPlayer(PlayerProtocol):
                 await self._refresh_now_playing()
                 await self._refresh_volume()
                 await self._refresh_zone()
+                while self._volume_refresh_pending:
+                    await self._refresh_volume()
             except (aiohttp.ClientError, TimeoutError, OSError) as err:
                 self.logger.debug("Poll failed for %s: %s", self.name, err)
                 self._attr_available = False
@@ -231,6 +234,12 @@ class BoseSoundTouchPlayer(PlayerProtocol):
             self._attr_elapsed_time = 0
             self._attr_elapsed_time_last_updated = time.time()
             self._attr_poll_interval = PLAYBACK_POLL_INTERVAL
+            while self._volume_refresh_pending:
+                try:
+                    await self._refresh_volume()
+                except (aiohttp.ClientError, TimeoutError, OSError) as err:
+                    self.logger.debug("Failed to refresh pending volume for %s: %s", self.name, err)
+                    break
         self.update_state()
 
     async def stop(self) -> None:
@@ -466,6 +475,9 @@ class BoseSoundTouchPlayer(PlayerProtocol):
             await self._handle_preset(preset_id)
             return
         if self._update_lock.locked():
+            if "volumeUpdated" in message:
+                # Never drop volume push notifications while poll/play holds the lock.
+                self._volume_refresh_pending = True
             # ignore message as we poll regularly too, and polling is the ultimate truth
             return
         async with self._update_lock:
@@ -480,6 +492,8 @@ class BoseSoundTouchPlayer(PlayerProtocol):
                     await self._refresh_options({PlayerOptionKeys.BASS})
                 if "infoUpdated" in message:
                     await self._refresh_options({PlayerOptionKeys.NETWORK_NAME})
+                while self._volume_refresh_pending:
+                    await self._refresh_volume()
                 self.update_state()
             except (aiohttp.ClientError, TimeoutError, OSError) as err:
                 self.logger.debug("Failed to refresh state for %s: %s", self.name, err)
@@ -525,9 +539,15 @@ class BoseSoundTouchPlayer(PlayerProtocol):
 
     async def _refresh_volume(self) -> None:
         """Refresh volume state from the speaker."""
+        self._volume_refresh_pending = False
         volume = await self._client.get_volume()
-        self._attr_volume_level = volume.actual_volume
-        self._attr_volume_muted = volume.mute_enabled
+        next_level = (
+            volume.target_volume if volume.target_volume is not None else volume.actual_volume
+        )
+        if next_level is not None:
+            self._attr_volume_level = next_level
+        if volume.mute_enabled is not None:
+            self._attr_volume_muted = volume.mute_enabled
 
     async def _refresh_now_playing(self) -> None:
         """Refresh playback state from the speaker."""
