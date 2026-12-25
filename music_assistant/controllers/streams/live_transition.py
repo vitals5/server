@@ -35,10 +35,13 @@ if TYPE_CHECKING:
 LOGGER = logging.getLogger(__name__)
 
 LIVE_TRANSITION_MAX_DURATION: float = 6.0
-LIVE_OPEN_TIMEOUT: float = 6.0
+LIVE_OPEN_TIMEOUT: float = 12.0
 BUFFERED_TAIL_MAX_DURATION: float = 4.0
 _MIN_OVERLAP_SECONDS: float = 0.25
-_PIPE_WRITE_CHUNK_BYTES: int = 256 * 1024
+_PIPE_WRITE_CHUNK_BYTES: int = 32 * 1024
+_MIX_READ_CHUNK_BYTES: int = 64 * 1024
+_MIX_READ_TIMEOUT_FLOOR: float = 8.0
+_MIX_READ_TIMEOUT_HEADROOM: float = 4.0
 
 
 @dataclass(slots=True, frozen=True)
@@ -211,6 +214,33 @@ def live_transition_eligible(
     return any(is_live_source(item.streamdetails, item.media_type) for item in items)
 
 
+def _build_live_crossfade_filter(duration: float, preset: str) -> str:
+    """Build a causal streaming crossfade graph without lookahead/areverse stalls."""
+    if duration <= 0:
+        raise ValueError("Live overlap duration must be positive")
+    if preset == "club_bass_swap" and duration >= 0.5:
+        d = f"{duration:.9f}".rstrip("0").rstrip(".")
+        mix = "duration=longest:dropout_transition=0:normalize=0"
+        end = 2 * duration / 3
+        width = min(duration / 3, end * 0.65)
+        start = f"{end - width:.9f}"
+        ramp = f"{width:.9f}"
+        return (
+            "[0:a]asplit=2[al_in][ah_in];"
+            f"[al_in]lowpass=f=250:p=2,lowpass=f=250:p=2,"
+            f"afade=t=out:st={start}:d={ramp}:curve=hsin[bass_a];"
+            f"[ah_in]highpass=f=250:p=2,highpass=f=250:p=2,"
+            f"afade=t=out:st=0:d={d}:curve=tri[high_a];"
+            "[1:a]asplit=2[bl_in][bh_in];"
+            f"[bl_in]lowpass=f=250:p=2,lowpass=f=250:p=2,"
+            f"afade=t=in:st={start}:d={ramp}:curve=hsin[bass_b];"
+            f"[bh_in]highpass=f=250:p=2,highpass=f=250:p=2,"
+            f"afade=t=in:st=0:d={d}:curve=tri[high_b];"
+            f"[bass_a][high_a][bass_b][high_b]amix=inputs=4:{mix}"
+        )
+    return build_dj_crossfade_filter(duration, preset)
+
+
 def _frame_align(byte_count: int, pcm_format: AudioFormat) -> int:
     """Round byte count down to a whole PCM frame boundary."""
     frame_size = pcm_format.channels * (pcm_format.bit_depth // 8)
@@ -287,10 +317,11 @@ async def _feed_pipe_async(
             if source:
                 await asyncio.to_thread(_write_all_blocking, write_fd, source)
         else:
-            async for chunk in source:
-                if not chunk:
-                    continue
-                await asyncio.to_thread(_write_all_blocking, write_fd, chunk)
+            async with aclosing(source):
+                async for chunk in source:
+                    if not chunk:
+                        continue
+                    await asyncio.to_thread(_write_all_blocking, write_fd, chunk)
     except BrokenPipeError:
         pass
     finally:
@@ -308,9 +339,10 @@ async def _feed_stdin_async(
             if source:
                 await proc.write(source)
         else:
-            async for chunk in source:
-                if chunk:
-                    await proc.write(chunk)
+            async with aclosing(source):
+                async for chunk in source:
+                    if chunk:
+                        await proc.write(chunk)
         await proc.write_eof()
     except BrokenPipeError, ConnectionResetError:
         pass
@@ -323,10 +355,11 @@ async def _finalize_mix_process(
     aborting: bool,
 ) -> None:
     """Cancel feeders and stop the FFmpeg overlap process cleanly."""
+    any_running = any(not task.done() for task in tasks)
     for task in tasks:
         if not task.done():
             task.cancel()
-    if aborting:
+    if aborting or any_running:
         await proc.kill()
     else:
         await proc.close()
@@ -361,6 +394,7 @@ async def mix_live_overlap(
     *,
     preset: str = "standard",
     master_limiter: bool = False,
+    read_timeout: float | None = None,
     logger: logging.Logger | None = None,
 ) -> AsyncGenerator[bytes]:
     """Mix two finite PCM overlaps (bytes or live async streams) via FFmpeg."""
@@ -368,7 +402,12 @@ async def mix_live_overlap(
     eff_duration = effective_live_duration(duration, preset)
     if eff_duration <= 0:
         raise ValueError("Live overlap duration must be positive")
-    graph = build_dj_crossfade_filter(eff_duration, preset)
+    chunk_timeout = (
+        read_timeout
+        if read_timeout is not None
+        else max(_MIX_READ_TIMEOUT_FLOOR, eff_duration + _MIX_READ_TIMEOUT_HEADROOM)
+    )
+    graph = _build_live_crossfade_filter(eff_duration, preset)
     if master_limiter:
         graph += f",{FLOW_MASTER_LIMITER}"
     fadeout_read_fd, fadeout_write_fd = os.pipe()
@@ -398,12 +437,26 @@ async def mix_live_overlap(
             stderr_task = asyncio.create_task(_drain_stderr())
             proc.attach_stderr_reader(stderr_task)
             try:
-                async for chunk in proc.iter_any():
-                    if chunk:
-                        got_output = True
-                        yield chunk
+                while True:
+                    try:
+                        chunk = await asyncio.wait_for(
+                            proc.read(_MIX_READ_CHUNK_BYTES), timeout=chunk_timeout
+                        )
+                    except TimeoutError:
+                        log.warning(
+                            "Live transition FFmpeg stalled after %.1fs without output; "
+                            "aborting mix",
+                            chunk_timeout,
+                        )
+                        raise
+                    if not chunk:
+                        break
+                    got_output = True
+                    yield chunk
             finally:
-                aborting = isinstance(sys.exception(), (asyncio.CancelledError, GeneratorExit))
+                aborting = isinstance(
+                    sys.exception(), (asyncio.CancelledError, GeneratorExit, TimeoutError)
+                )
                 await _finalize_mix_process(proc, (fadein_task, fadeout_task), aborting=aborting)
 
         _raise_if_mix_failed(proc.returncode, got_output, stderr_lines, log)
@@ -469,6 +522,7 @@ async def _bounded_overlap_stream(
 ) -> AsyncGenerator[bytes]:
     """Yield up to `limit_bytes` from an active PCM source without closing past overshoot."""
     sent = 0
+    pending_consumed = False
     try:
         if initial_bytes:
             take = min(len(initial_bytes), max(0, limit_bytes - sent))
@@ -481,6 +535,7 @@ async def _bounded_overlap_stream(
                 return
 
         if pending_task is not None:
+            pending_consumed = True
             chunk = await pending_task
             if chunk is None:
                 return
@@ -507,6 +562,8 @@ async def _bounded_overlap_stream(
             if take < len(chunk) and overshoot is not None:
                 overshoot.extend(chunk[take:])
     finally:
+        if pending_task is not None and (not pending_consumed or not pending_task.done()):
+            await _cancel_pull_task(pending_task)
         if on_complete is not None:
             await on_complete()
 
@@ -665,9 +722,7 @@ async def _run_dual_overlap_mix(
     state.pending_a_task = None
     b_overshoot = bytearray()
     stats = _MixStats()
-    a_gen = _bounded_overlap_stream(
-        state.a_seed, pending_a, source_a_stream, overlap_bytes, on_complete=ensure_a_closed
-    )
+    a_gen = _bounded_overlap_stream(state.a_seed, pending_a, source_a_stream, overlap_bytes)
     b_gen = _bounded_overlap_stream(
         pre_roll.first_chunk, None, pre_roll.stream, overlap_bytes, overshoot=b_overshoot
     )
@@ -679,6 +734,9 @@ async def _run_dual_overlap_mix(
         if stats.fallback_needed and pre_roll.first_chunk and not b_overshoot:
             b_overshoot.extend(pre_roll.first_chunk)
     finally:
+        with suppress(Exception):
+            await a_gen.aclose()
+        await _cancel_pull_task(pending_a)
         await ensure_a_closed()
     _record_switched_outcome(
         outcome,

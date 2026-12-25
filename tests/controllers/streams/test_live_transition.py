@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from functools import partial
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Self, cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -13,11 +14,13 @@ from music_assistant_models.errors import QueueEmpty
 
 from music_assistant.constants import CONF_DJ_LIVE_TRANSITIONS, CONF_DJ_MODE_ENABLED
 from music_assistant.controllers.streams import StreamsController
+from music_assistant.controllers.streams.constants import FLOW_MASTER_LIMITER
 from music_assistant.controllers.streams.controller import _plays_as_flow
 from music_assistant.controllers.streams.flow_skip import FlowLog
 from music_assistant.controllers.streams.live_transition import (
     LiveTransitionOptions,
     LiveTransitionOutcome,
+    _build_live_crossfade_filter,
     buffered_tail_handover,
     dual_stream_live_transition,
     effective_live_duration,
@@ -609,3 +612,318 @@ async def test_unknown_duration_track_keeps_natural_flow_crossfade(
     assert first.streamdetails.duration > 0
     assert second.streamdetails.duration is not None
     assert second.streamdetails.duration > 0
+
+
+def test_live_crossfade_filter_is_causal() -> None:
+    """Live crossfade graphs must stay causal (no areverse) and support limiter chaining."""
+    bass_swap = _build_live_crossfade_filter(6.0, "club_bass_swap")
+    assert "areverse" not in bass_swap
+    assert "lowpass=f=250:p=2,lowpass=f=250:p=2" in bass_swap
+    assert "highpass=f=250:p=2,highpass=f=250:p=2" in bass_swap
+    assert bass_swap.endswith("amix=inputs=4:duration=longest:dropout_transition=0:normalize=0")
+    assert f"{bass_swap},{FLOW_MASTER_LIMITER}".endswith(FLOW_MASTER_LIMITER)
+
+    for preset in ("standard", "quick_cut", "echo_out"):
+        graph = _build_live_crossfade_filter(2.0, preset)
+        assert "areverse" not in graph
+        assert "amix=" in graph
+
+    with pytest.raises(ValueError, match="positive"):
+        _build_live_crossfade_filter(0.0, "club_bass_swap")
+
+
+async def test_dual_overlap_cancels_unconsumed_pending_a_and_closes_after_eof() -> None:
+    """Cancel in-flight pending_a before closing Source A when seed already fills overlap."""
+    events: list[str] = []
+    source_a_waiting = asyncio.Event()
+
+    async def _source_a() -> AsyncGenerator[bytes]:
+        source_a_waiting.set()
+        try:
+            await asyncio.sleep(10.0)
+            yield b"A" * SAMPLE_SIZE
+        finally:
+            events.append("source_a_closed_gen")
+
+    source_a_gen = _source_a()
+    initial_a = b"A" * (SAMPLE_SIZE * 2)  # Exceeds quick_cut (1.5s) overlap_bytes.
+
+    async def _open_b() -> tuple[AsyncGenerator[bytes], float]:
+        await source_a_waiting.wait()
+
+        async def _stream_b() -> AsyncGenerator[bytes]:
+            yield b"B" * (SAMPLE_SIZE * 2)
+
+        return _stream_b(), 0.0
+
+    async def _close_a() -> None:
+        events.append("close_a_called")
+        await source_a_gen.aclose()
+
+    async def _recording_mix(
+        fade_out_pcm: bytes | AsyncGenerator[bytes],
+        fade_in_pcm: bytes | AsyncGenerator[bytes],
+        _pcm_format: Any,
+        _duration: float,
+        **_kwargs: Any,
+    ) -> AsyncGenerator[bytes]:
+        assert not isinstance(fade_out_pcm, bytes)
+        async for _chunk in fade_out_pcm:
+            pass
+        events.append("a_gen_drained")
+        assert not isinstance(fade_in_pcm, bytes)
+        async for _chunk in fade_in_pcm:
+            pass
+        yield b"M" * (SAMPLE_SIZE // 2)
+
+    outcome = LiveTransitionOutcome()
+    output = [
+        chunk
+        async for chunk in dual_stream_live_transition(
+            source_a_gen,
+            initial_a,
+            _open_b,
+            _close_a,
+            TEST_PCM_FORMAT,
+            1.5,
+            outcome,
+            options=LiveTransitionOptions(preset="quick_cut", mix_fn=_recording_mix),
+        )
+    ]
+
+    assert outcome.switched is True
+    assert output
+    assert "source_a_closed_gen" in events
+    assert "a_gen_drained" in events
+    assert "close_a_called" in events
+    assert events.index("a_gen_drained") < events.index("close_a_called")
+    # The unconsumed pending_a pull task settles before close_a calls aclose().
+    assert events.index("source_a_closed_gen") < events.index("close_a_called")
+
+
+async def test_mix_live_overlap_watchdog_timeout_kills_and_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stalled FFmpeg hits read watchdog timeout, is killed, and falls back to Target B."""
+    fake_procs: list[_StalledProcess] = []
+
+    class _StalledProcess:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            self.killed = False
+            self.closed = False
+            self.returncode: int | None = None
+            fake_procs.append(self)
+
+        async def __aenter__(self) -> Self:
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            self.closed = True
+
+        def attach_stderr_reader(self, _task: asyncio.Task[None]) -> None:
+            pass
+
+        async def iter_stderr(self) -> AsyncGenerator[str]:
+            if False:
+                yield ""
+
+        async def read(self, _size: int) -> bytes:
+            await asyncio.sleep(10.0)
+            return b""
+
+        async def write(self, _data: bytes) -> None:
+            await asyncio.sleep(0)
+
+        async def write_eof(self) -> None:
+            await asyncio.sleep(0)
+
+        async def kill(self) -> None:
+            self.killed = True
+            self.returncode = -9
+
+        async def close(self) -> None:
+            self.closed = True
+            self.returncode = 0
+
+    monkeypatch.setattr(
+        "music_assistant.controllers.streams.live_transition.AsyncProcess",
+        _StalledProcess,
+    )
+
+    with pytest.raises(TimeoutError):
+        async for _chunk in mix_live_overlap(
+            b"A" * SAMPLE_SIZE,
+            b"B" * SAMPLE_SIZE,
+            TEST_PCM_FORMAT,
+            1.0,
+            preset="club_bass_swap",
+            read_timeout=0.05,
+        ):
+            pass
+
+    assert len(fake_procs) == 1
+    assert fake_procs[0].killed is True
+
+    async def _source_a() -> AsyncGenerator[bytes]:
+        yield b"A" * SAMPLE_SIZE
+
+    async def _open_b() -> tuple[AsyncGenerator[bytes], float]:
+        async def _stream_b() -> AsyncGenerator[bytes]:
+            yield b"B" * (SAMPLE_SIZE * 2)
+
+        return _stream_b(), 0.0
+
+    async def _close_a() -> None:
+        await asyncio.sleep(0)
+
+    outcome = LiveTransitionOutcome()
+    mix_with_short_timeout = partial(mix_live_overlap, read_timeout=0.05)
+    async for _chunk in dual_stream_live_transition(
+        _source_a(),
+        b"",
+        _open_b,
+        _close_a,
+        TEST_PCM_FORMAT,
+        1.0,
+        outcome,
+        options=LiveTransitionOptions(preset="club_bass_swap", mix_fn=mix_with_short_timeout),
+    ):
+        pass
+
+    assert len(fake_procs) == 2
+    assert fake_procs[1].killed is True
+    assert outcome.switched is True
+    assert outcome.next_stream is not None
+    tail = b"".join([chunk async for chunk in outcome.next_stream])
+    assert b"B" in tail
+
+
+def _track_target(item_id: str, name: str) -> SimpleNamespace:
+    """Build a seekable regular track item for Radio -> Track tests."""
+    item = flow_queue_item(item_id, name, duration=240)
+    item.streamdetails.media_type = MediaType.TRACK
+    item.streamdetails.allow_seek = True
+    item.streamdetails.provider = f"library--{item_id}"
+    item.uri = f"library://track/{item_id}"
+    return item
+
+
+async def _radio_then_track_items(item: SimpleNamespace, **_kwargs: Any) -> AsyncGenerator[bytes]:
+    """Yield finite PCM chunks for radio and track test items."""
+    if item.media_type == MediaType.RADIO:
+        for _ in range(10):
+            yield b"R" * (SAMPLE_SIZE // 2)
+            await asyncio.sleep(0)
+    else:
+        yield b"B" * SAMPLE_SIZE
+
+
+async def test_live_transition_claims_target_and_resets_mixing_skip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Claim Track B while preparing Radio -> Track and clear mixing_skip after switch."""
+    radio_a = _radio_item("r1", "Radio A")
+    track_b = _track_target("t2", "Track B")
+    audio, queue, mass = two_track_flow_audio(monkeypatch, next_item=None, load_next=QueueEmpty)
+    _configure_live(mass, enabled=True)
+    mass.streams.audio = audio
+    data = mass.player_queues.queue_data.return_value
+    data.queue = queue
+    mass.player_queues.queue_data_or_none.return_value = data
+
+    claimed_in_get_buffer: list[bool] = []
+
+    async def _get_buffer(item: Any, **_kwargs: Any) -> Any:
+        claimed_in_get_buffer.append(audio.item_claimed(item))
+        return track_b.streamdetails.buffer
+
+    monkeypatch.setattr(audio, "mark_new_playback", _noop)
+    monkeypatch.setattr(audio, "get_audio_buffer", _get_buffer)
+    monkeypatch.setattr(audio, "get_queue_item_stream", _radio_then_track_items)
+    monkeypatch.setattr(
+        "music_assistant.controllers.streams.audio.dual_stream_live_transition",
+        _dual_with_concat_mix,
+    )
+
+    stream = audio.get_queue_flow_stream(cast("Any", queue), cast("Any", radio_a), TEST_PCM_FORMAT)
+    assert await anext(stream) == b"R" * (SAMPLE_SIZE // 2)
+
+    log = data.flow_mode_stream_log
+    assert isinstance(log, FlowLog)
+    assert await StreamsController.trigger_flow_skip(
+        mass.streams, queue.queue_id, cast("Any", track_b), transition_only=True
+    )
+    async for _chunk in stream:
+        pass
+
+    assert claimed_in_get_buffer == [True]
+    assert log.mixing_skip is False
+    assert audio.item_claimed(cast("Any", track_b)) is False
+
+
+async def test_live_transition_resets_mixing_skip_on_error_and_supersede(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Clear mixing_skip and release target claim on exception or session supersede."""
+    audio, queue, mass = two_track_flow_audio(monkeypatch, next_item=None, load_next=QueueEmpty)
+    _configure_live(mass, enabled=True)
+    mass.streams.audio = audio
+    data = mass.player_queues.queue_data.return_value
+    data.queue = queue
+    mass.player_queues.queue_data_or_none.return_value = data
+    monkeypatch.setattr(audio, "mark_new_playback", _noop)
+    monkeypatch.setattr(audio, "get_queue_item_stream", _radio_then_track_items)
+
+    # Unexpected exception mid-transition must still clear mixing_skip and release claim.
+    radio_c = _radio_item("r3", "Radio C")
+    track_d = _track_target("t4", "Track D")
+
+    async def _exploding_transition(*_args: Any, **_kwargs: Any) -> AsyncGenerator[bytes]:
+        raise RuntimeError("boom")
+        yield b""
+
+    monkeypatch.setattr(
+        "music_assistant.controllers.streams.audio.dual_stream_live_transition",
+        _exploding_transition,
+    )
+    err_stream = audio.get_queue_flow_stream(
+        cast("Any", queue), cast("Any", radio_c), TEST_PCM_FORMAT
+    )
+    assert await anext(err_stream) == b"R" * (SAMPLE_SIZE // 2)
+    err_log = data.flow_mode_stream_log
+    assert isinstance(err_log, FlowLog)
+    assert await StreamsController.trigger_flow_skip(
+        mass.streams, queue.queue_id, cast("Any", track_d), transition_only=True
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        async for _chunk in err_stream:
+            pass
+    assert err_log.mixing_skip is False
+    assert audio.item_claimed(cast("Any", track_d)) is False
+
+    # Session superseded mid-transition must also clear mixing_skip and release claim.
+    radio_e = _radio_item("r5", "Radio E")
+    track_f = _track_target("t6", "Track F")
+
+    async def _superseding_transition(*_args: Any, **_kwargs: Any) -> AsyncGenerator[bytes]:
+        data.session_id = "new-session"
+        yield b"X" * (SAMPLE_SIZE // 4)
+
+    monkeypatch.setattr(
+        "music_assistant.controllers.streams.audio.dual_stream_live_transition",
+        _superseding_transition,
+    )
+    data.session_id = "sess-superseded"
+    sup_stream = audio.get_queue_flow_stream(
+        cast("Any", queue), cast("Any", radio_e), TEST_PCM_FORMAT, session_id="sess-superseded"
+    )
+    assert await anext(sup_stream) == b"R" * (SAMPLE_SIZE // 2)
+    sup_log = data.flow_mode_stream_log
+    assert isinstance(sup_log, FlowLog)
+    assert await StreamsController.trigger_flow_skip(
+        mass.streams, queue.queue_id, cast("Any", track_f), transition_only=True
+    )
+    async for _chunk in sup_stream:
+        pass
+    assert sup_log.mixing_skip is False
+    assert audio.item_claimed(cast("Any", track_f)) is False

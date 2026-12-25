@@ -3318,102 +3318,110 @@ class StreamsAudio:
                             if live_target is None or live_target.streamdetails is None:
                                 flow_log.cancel_request()
                             else:
-                                await incoming_prefetcher.close()
-                                seed_a = bytes(crossfade_buffer) + chunk
-                                crossfade_buffer = bytearray()
-                                target_is_live = is_live_source(
-                                    live_target.streamdetails, live_target.media_type
+                                live_target_claim = ItemClaim(
+                                    f"live target of {queue.display_name}", flow_session_id
                                 )
-                                target_speed = cast(
-                                    "float",
-                                    live_target.extra_attributes.get("playback_speed", 1.0),
-                                )
-                                if target_is_live:
-                                    live_target.streamdetails.queue_id = queue.queue_id
+                                self._item_claims.move_claim(live_target_claim, live_target)
+                                try:
+                                    await incoming_prefetcher.close()
+                                    seed_a = bytes(crossfade_buffer) + chunk
+                                    crossfade_buffer = bytearray()
+                                    target_is_live = is_live_source(
+                                        live_target.streamdetails, live_target.media_type
+                                    )
+                                    target_speed = cast(
+                                        "float",
+                                        live_target.extra_attributes.get("playback_speed", 1.0),
+                                    )
+                                    if target_is_live:
+                                        live_target.streamdetails.queue_id = queue.queue_id
 
-                                open_target_fn = partial(
-                                    self._open_live_transition_target,
-                                    live_target,
-                                    target_is_live=target_is_live,
-                                    live_cue=live_cue,
-                                    target_speed=target_speed,
-                                    pcm_format=pcm_format,
-                                    flow_session_id=flow_session_id,
-                                )
-                                close_source_a_fn = partial(
-                                    _close_live_source_a,
-                                    item_stream,
-                                    source_buffer,
-                                )
-                                outcome = LiveTransitionOutcome()
-                                use_handover = requires_single_stream_handover(
-                                    self.mass,
-                                    queue_track.streamdetails,
-                                    live_target.streamdetails,
-                                )
-                                transition_fn = (
-                                    buffered_tail_handover
-                                    if use_handover
-                                    else dual_stream_live_transition
-                                )
-                                async with aclosing(
-                                    transition_fn(
+                                    open_target_fn = partial(
+                                        self._open_live_transition_target,
+                                        live_target,
+                                        target_is_live=target_is_live,
+                                        live_cue=live_cue,
+                                        target_speed=target_speed,
+                                        pcm_format=pcm_format,
+                                        flow_session_id=flow_session_id,
+                                    )
+                                    close_source_a_fn = partial(
+                                        _close_live_source_a,
                                         item_stream,
-                                        seed_a,
-                                        open_target_fn,
-                                        close_source_a_fn,
-                                        pcm_format,
-                                        live_duration,
-                                        outcome,
-                                        options=LiveTransitionOptions(
-                                            preset=transition_preset(self.mass),
-                                            master_limiter=flow_limiter_enabled(self.mass),
-                                            logger=self.logger,
-                                        ),
+                                        source_buffer,
                                     )
-                                ) as live_stream:
-                                    async for live_chunk in live_stream:
-                                        if _superseded():
-                                            return
-                                        yield live_chunk
-                                flow_log.mixing_skip = False
-                                if outcome.switched and outcome.next_stream is not None:
-                                    a_total = bytes_written + outcome.a_credited_bytes
-                                    a_secs = a_total / pcm_sample_size
-                                    queue_track.streamdetails.seconds_streamed = a_secs
-                                    play_log_entry.seconds_streamed = a_secs
-                                    live_target.streamdetails.seek_position = (
-                                        live_cue + outcome.b_seek_offset
+                                    outcome = LiveTransitionOutcome()
+                                    use_handover = requires_single_stream_handover(
+                                        self.mass,
+                                        queue_track.streamdetails,
+                                        live_target.streamdetails,
                                     )
-                                    next_entry = PlayLogEntry(
-                                        live_target.queue_item_id,
-                                        seek_position=live_target.streamdetails.seek_position,
+                                    transition_fn = (
+                                        buffered_tail_handover
+                                        if use_handover
+                                        else dual_stream_live_transition
                                     )
-                                    flow_log.append(next_entry)
-                                    flow_log.current = live_target
-                                    self._item_claims.move_claim(flow_claim, live_target)
-                                    adopted_item = live_target
-                                    adopted_stream = outcome.next_stream
-                                    adopted_entry = next_entry
-                                    adopted_bytes = outcome.b_credited_bytes
-                                    live_switched = True
-                                    break
-                                # Failed or timed out — keep Source A alive if it was not closed.
-                                flow_log.cancel_request()
-                                bytes_written += outcome.a_credited_bytes
-                                if not outcome.source_a_closed:
-                                    self.mass.player_queues.restore_failed_live_transition(
-                                        queue.queue_id, queue_track, flow_log
-                                    )
-                                    if outcome.pending_a_task is not None:
-                                        pending_chunk = await outcome.pending_a_task
-                                        if pending_chunk:
-                                            yield pending_chunk
-                                            bytes_written += len(pending_chunk)
-                                    if outcome.source_a_eof:
+                                    async with aclosing(
+                                        transition_fn(
+                                            item_stream,
+                                            seed_a,
+                                            open_target_fn,
+                                            close_source_a_fn,
+                                            pcm_format,
+                                            live_duration,
+                                            outcome,
+                                            options=LiveTransitionOptions(
+                                                preset=transition_preset(self.mass),
+                                                master_limiter=flow_limiter_enabled(self.mass),
+                                                logger=self.logger,
+                                            ),
+                                        )
+                                    ) as live_stream:
+                                        async for live_chunk in live_stream:
+                                            if _superseded():
+                                                return
+                                            yield live_chunk
+                                    flow_log.mixing_skip = False
+                                    if outcome.switched and outcome.next_stream is not None:
+                                        a_total = bytes_written + outcome.a_credited_bytes
+                                        a_secs = a_total / pcm_sample_size
+                                        queue_track.streamdetails.seconds_streamed = a_secs
+                                        play_log_entry.seconds_streamed = a_secs
+                                        live_target.streamdetails.seek_position = (
+                                            live_cue + outcome.b_seek_offset
+                                        )
+                                        next_entry = PlayLogEntry(
+                                            live_target.queue_item_id,
+                                            seek_position=live_target.streamdetails.seek_position,
+                                        )
+                                        flow_log.append(next_entry)
+                                        flow_log.current = live_target
+                                        self._item_claims.move_claim(flow_claim, live_target)
+                                        adopted_item = live_target
+                                        adopted_stream = outcome.next_stream
+                                        adopted_entry = next_entry
+                                        adopted_bytes = outcome.b_credited_bytes
+                                        live_switched = True
                                         break
-                                    continue
-                                break
+                                    # Failed or timed out — keep Source A alive if it was not closed.
+                                    flow_log.cancel_request()
+                                    bytes_written += outcome.a_credited_bytes
+                                    if not outcome.source_a_closed:
+                                        self.mass.player_queues.restore_failed_live_transition(
+                                            queue.queue_id, queue_track, flow_log
+                                        )
+                                        if outcome.pending_a_task is not None:
+                                            pending_chunk = await outcome.pending_a_task
+                                            if pending_chunk:
+                                                yield pending_chunk
+                                                bytes_written += len(pending_chunk)
+                                        if outcome.source_a_eof:
+                                            break
+                                        continue
+                                    break
+                                finally:
+                                    flow_log.mixing_skip = False
+                                    self._item_claims.move_claim(live_target_claim, None)
 
                         if flow_log.skip_event.is_set() and not last_fadeout_part:
                             crossfade_buffer.extend(chunk)
