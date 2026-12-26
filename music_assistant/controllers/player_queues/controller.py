@@ -1202,15 +1202,24 @@ class PlayerQueuesController(
         required_scope=Scope.QUEUES_CONTROL,
         allow_impersonation=True,
     )
-    def clear(self, queue_id: str, skip_stop: bool = False) -> None:
+    def clear(
+        self,
+        queue_id: str,
+        skip_stop: bool = False,
+        keep_current_item: bool = False,
+    ) -> None:
         """
         Clear all items in the queue, switching shuffle off with them.
 
         :param queue_id: queue_id of the queue to clear.
         :param skip_stop: Leave the player alone instead of stopping its playback.
+        :param keep_current_item: Keep the currently playing item running and only
+            clear Deck B / upcoming items. Falls back to a full clear when idle or paused.
         """
         queue_id = self._resolve_queue_id(queue_id)
         self._check_player_permission(queue_id)
+        if keep_current_item and self._clear_upcoming(queue_id):
+            return
         self._clear(queue_id, skip_stop)
         # clearing is an explicit "start over" gesture by the user, so a shuffle that belonged to
         # the discarded content must not carry over into whatever is played next
@@ -2340,6 +2349,12 @@ class PlayerQueuesController(
                 # into the previous list: follow the item to where it sits now
                 queue.current_index = current_index
                 queue.next_item = self.get_next_item(queue_id, current_index)
+            else:
+                queue.next_item = (
+                    self.get_next_item(queue_id, current_index)
+                    if len(queue_items) > 1 or queue.repeat_mode == RepeatMode.ONE
+                    else None
+                )
         self.release_unneeded_audio(queue_id)
         self.signal_update(queue_id, True)
         self.update_next_item_on_player(queue_id)
@@ -3388,6 +3403,40 @@ class PlayerQueuesController(
         self._seek_running_play(queue_data, position - play_start)
         self._repin_sleep_timer(queue.queue_id)
         await protocol.seek(position - int(play_start))
+
+    def _clear_upcoming(self, queue_id: str) -> bool:
+        """Keep the currently playing item at index 0 and drop all other queue items."""
+        queue_data = self._queue_data[queue_id]
+        queue = queue_data.queue
+        if queue.state != PlaybackState.PLAYING or queue.current_index is None:
+            return False
+        current_item = queue.current_item or self.get_item(queue_id, queue.current_index)
+        if current_item is None or self.index_by_id(queue_id, current_item.queue_item_id) is None:
+            return False
+        self._cancel_content_work(queue_id)
+        self.store_sources(queue, [])
+        if queue.is_dynamic:
+            queue.shuffle_enabled = False
+        queue.is_dynamic = False
+        queue.smart_shuffle_active = self.is_smart_shuffle_active(queue)
+        queue.ended = False
+        queue_data.play_next_item_ids.clear()
+        queue_data.next_item_id_enqueued = None
+        queue_data.next_item_replaceable = False
+        if (
+            isinstance(log := queue_data.flow_mode_stream_log, FlowLog)
+            and log.skip_event.is_set()
+            and not log.mixing_skip
+        ):
+            log.cancel_request()
+        current_item.sort_index = 0
+        queue.current_index = 0
+        queue.current_item = current_item
+        queue.next_item = None
+        if queue.index_in_buffer is not None:
+            queue.index_in_buffer = 0
+        self.update_items(queue_id, [current_item])
+        return True
 
     def _clear(self, queue_id: str, skip_stop: bool = False) -> None:
         """Drop the queue's items and playback position, leaving user settings untouched."""
