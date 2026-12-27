@@ -272,31 +272,36 @@ async def test_stop_uses_key_for_native_source(monkeypatch: pytest.MonkeyPatch) 
 async def test_refresh_volume_prefers_target_and_preserves_on_none() -> None:
     """Prefer target_volume while ramping, fall back to actual, never wipe to None."""
     _, protocol, _, client = _streaming_protocol()
+
+    def _state() -> tuple[int | None, bool | None]:
+        return protocol._attr_volume_level, protocol._attr_volume_muted
+
     client.get_volume = AsyncMock(
         return_value=Volume(target_volume=40, actual_volume=33, mute_enabled=False)
     )
     await protocol._refresh_volume()
-    assert protocol._attr_volume_level == 40
-    assert protocol._attr_volume_muted is False
+    assert _state() == (40, False)
 
     client.get_volume = AsyncMock(
         return_value=Volume(target_volume=None, actual_volume=28, mute_enabled=True)
     )
     await protocol._refresh_volume()
-    assert protocol._attr_volume_level == 28
-    assert protocol._attr_volume_muted is True
+    assert _state() == (28, True)
 
     client.get_volume = AsyncMock(
         return_value=Volume(target_volume=None, actual_volume=None, mute_enabled=None)
     )
     await protocol._refresh_volume()
-    assert protocol._attr_volume_level == 28
-    assert protocol._attr_volume_muted is True
+    assert _state() == (28, True)
 
 
 async def test_volume_updated_coalesced_while_lock_held() -> None:
     """A volumeUpdated message arriving during poll/play is deferred, never dropped."""
     _, protocol, _, client = _streaming_protocol()
+
+    def _pending() -> bool:
+        return protocol._volume_refresh_pending
+
     client.get_volume = AsyncMock(
         return_value=Volume(target_volume=55, actual_volume=55, mute_enabled=False)
     )
@@ -305,10 +310,10 @@ async def test_volume_updated_coalesced_while_lock_held() -> None:
 
     async with protocol._update_lock:
         await protocol._handle_update_message('<volumeUpdated deviceID="AABB" />')
-        assert protocol._volume_refresh_pending is True
+        assert _pending() is True
 
     await protocol.poll()
-    assert protocol._volume_refresh_pending is False
+    assert _pending() is False
     assert protocol._attr_volume_level == 55
     assert client.get_volume.await_count == 1
 
@@ -325,6 +330,6 @@ async def test_volume_updated_coalesced_while_lock_held() -> None:
 
     client.get_volume = AsyncMock(side_effect=_get_volume_with_push)
     await protocol._handle_update_message('<volumeUpdated deviceID="AABB" />')
-    assert protocol._volume_refresh_pending is False
+    assert _pending() is False
     assert protocol._attr_volume_level == 62
     assert calls == 2

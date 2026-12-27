@@ -35,7 +35,7 @@ def _setup_controller(
     is_dynamic: bool = False,
 ) -> tuple[Any, PlayerQueueData, list[QueueItem]]:
     """Build a bare PlayerQueuesController with four queued items."""
-    ctrl = bare_queue_controller()
+    ctrl: Any = bare_queue_controller()
     ctrl.logger = Mock()
     ctrl.mass = MagicMock()
     ctrl.mass.players.get_player = Mock(return_value=None)
@@ -45,7 +45,7 @@ def _setup_controller(
     ctrl.update_next_item_on_player = Mock()
     ctrl.release_unneeded_audio = Mock()
     ctrl.stop = Mock()
-    ctrl._resolve_queue_id = lambda qid: qid
+    ctrl._resolve_queue_id = lambda queue_id: queue_id
     ctrl._check_player_permission = Mock()
     ctrl._cancel_content_work = Mock()
     ctrl._managed_pool = Mock()
@@ -106,9 +106,15 @@ async def test_clear_keep_current_item_preserves_playing_track_and_clears_upcomi
     assert data.queue.next_item is None
     assert data.queue.shuffle_enabled is True
     assert items[1].sort_index == 0
-    assert data.next_item_id_enqueued is None
-    assert data.next_item_replaceable is False
-    assert not data.play_next_item_ids
+
+    def _upcoming_state() -> tuple[str | None, bool, set[str]]:
+        return (
+            data.next_item_id_enqueued,
+            data.next_item_replaceable,
+            data.play_next_item_ids,
+        )
+
+    assert _upcoming_state() == (None, False, set())
     assert not log.skip_event.is_set()
 
     new1 = _item("q1", "n1")

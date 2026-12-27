@@ -32,6 +32,10 @@ async def test_flow_output_limits_only_when_enabled(enabled: bool, item_id: str 
     ctrl.mass.config.get_raw_core_config_value.return_value = enabled
     ctrl.audio = MagicMock()
     ctrl.audio.get_player_output_plan.return_value.filter_params = []
+    ctrl.audio.get_live_dsp_stream.side_effect = lambda audio_input, output_plan, *_args, **_kw: (
+        audio_input,
+        output_plan.filter_params,
+    )
     pcm = _tone(2)
 
     async def source() -> Any:
@@ -67,3 +71,57 @@ async def test_limit_crossfade_before_pcm_conversion() -> None:
     output = b"".join([part async for part in fade.apply(pcm, pcm, PCM)])
     assert len(output) == len(pcm)
     assert 0.94 < max(map(abs, array("f", output))) <= 0.950001
+
+
+@pytest.mark.parametrize(("enabled", "item_id"), [(True, None), (False, None), (True, "item")])
+def test_player_encode_appends_limiter_without_mutating_plan(
+    enabled: bool, item_id: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Attach FLOW_MASTER_LIMITER only to flow encodes without mutating the DSP plan."""
+    ctrl: Any = StreamsController.__new__(StreamsController)
+    ctrl.mass = MagicMock()
+    ctrl.mass.config.get_raw_core_config_value.return_value = enabled
+    ctrl.audio = MagicMock()
+    plan_filters: list[str] = []
+    ctrl.audio.get_player_output_plan.return_value.filter_params = plan_filters
+    ctrl.audio.get_live_dsp_stream.side_effect = lambda audio_input, output_plan, *_args, **_kw: (
+        audio_input,
+        output_plan.filter_params,
+    )
+    captured: dict[str, Any] = {}
+
+    def _fake_ffmpeg(**kwargs: Any) -> str:
+        captured.update(kwargs)
+        return "stream"
+
+    monkeypatch.setattr(
+        "music_assistant.controllers.streams.controller.get_ffmpeg_stream", _fake_ffmpeg
+    )
+
+    async def source() -> Any:
+        yield b""
+
+    result = ctrl._player_encode(
+        source(),
+        MagicMock(),
+        PCM,
+        PCM,
+        queue_id="q",
+        session_id="s",
+        queue_item_id=item_id,
+        pacing_args=[],
+    )
+    assert result == "stream"
+    assert plan_filters == []
+    expected = [FLOW_MASTER_LIMITER] if enabled and item_id is None else []
+    assert captured["filter_params"] == expected
+
+
+def test_crossfade_ffmpeg_args_include_limiter_only_when_enabled() -> None:
+    """Append FLOW_MASTER_LIMITER to the filter graph only when master_limiter is set."""
+    pcm = _tone(1)
+    fade = StandardCrossFade(logging.getLogger(__name__), 1)
+    fade.build(len(pcm), len(pcm), PCM)
+    assert FLOW_MASTER_LIMITER not in ";".join(fade._mix_ffmpeg_args(PCM, 9))
+    fade.master_limiter = True
+    assert f",{FLOW_MASTER_LIMITER}" in ";".join(fade._mix_ffmpeg_args(PCM, 9))

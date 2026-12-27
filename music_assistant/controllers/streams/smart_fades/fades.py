@@ -33,7 +33,7 @@ from music_assistant.controllers.streams.smart_fades.models import (
 from music_assistant.controllers.streams.smart_fades.planner import SmartCrossFadePlanner
 from music_assistant.controllers.streams.smart_fades.renderer import TransitionRenderer
 from music_assistant.controllers.streams.smart_fades.window import anchor_cue
-from music_assistant.helpers.audio import iter_pcm_slices
+from music_assistant.helpers.audio import iter_pcm_slices, iter_whole_pcm_frames
 from music_assistant.helpers.ffmpeg import get_ffmpeg_channel_args
 from music_assistant.helpers.process import AsyncProcess
 
@@ -194,7 +194,7 @@ class SmartFade(ABC):
                 # stderr_lines, keeping the error messages below intact
                 proc.attach_stderr_reader(stderr_task)
                 try:
-                    async for chunk in proc.iter_any():
+                    async for chunk in iter_whole_pcm_frames(proc.iter_any(), pcm_format):
                         got_output = True
                         yield chunk
                 finally:
@@ -357,7 +357,11 @@ class SmartCrossFade(SmartFade):
             fade_out_bytes_len / pcm_format.pcm_sample_size,
         )
         self.plan = self.planner.plan(
-            self.fade_out_analysis, self.fade_in_analysis, buffer_duration, manual_skip=manual_skip
+            self.fade_out_analysis,
+            self.fade_in_analysis,
+            buffer_duration,
+            fade_in_duration=fade_in_bytes_len / pcm_format.pcm_sample_size,
+            manual_skip=manual_skip,
         )
         if preserve_entry:
             self.plan = anchor_cue(

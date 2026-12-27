@@ -393,7 +393,10 @@ def parse_value(
     origin = get_origin(value_type)
     if origin is tuple and (subtypes := get_args(value_type)) and subtypes[-1] is not Ellipsis:
         return _parse_fixed_length_tuple(name, value, value_type, subtypes, allow_value_convert)
-    if origin in (tuple, list, set, frozenset, Sequence, Iterable):
+    # a list subclass such as UniqueList is rebuilt as its own type
+    if origin in (tuple, list, set, frozenset, Sequence, Iterable) or (
+        isinstance(origin, type) and issubclass(origin, list)
+    ):
         return _parse_sequence(name, value, value_type, origin, allow_value_convert)
     if origin is dict:
         return _parse_dict(name, value, value_type, allow_value_convert)
@@ -411,7 +414,8 @@ def parse_value(
         raise KeyError(msg)
 
     try:
-        if issubclass(value_type, Enum):
+        # an enum that falls back to a member for an unknown value would take a list or a dict
+        if issubclass(value_type, Enum) and not isinstance(value, list | dict):
             return value_type(value)
         if issubclass(value_type, datetime):
             assert isinstance(value, str)  # for type checking

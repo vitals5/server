@@ -18,7 +18,7 @@ from dataclasses import dataclass, replace
 from functools import partial, wraps
 from ipaddress import ip_address
 from math import ceil, isfinite
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, cast
 
 from aiofiles.os import wrap
 from aiohttp import web
@@ -31,6 +31,7 @@ from music_assistant_models.enums import (
     ContentType,
     CrossfadeMode,
     MediaType,
+    PlaybackState,
     PlayerFeature,
     ProviderType,
     StreamType,
@@ -48,11 +49,11 @@ from music_assistant_models.helpers import get_global_cache_value
 from music_assistant_models.media_items import AudioFormat, Track
 
 from music_assistant.constants import (
+    CACHE_ATTR_LIBSOXR_PRESENT,
     CONF_BACKGROUND_SCAN_CONCURRENCY,
     CONF_BIND_IP,
     CONF_BIND_PORT,
     CONF_CROSSFADE_MODE,
-    CONF_ENTRY_ENABLE_ICY_METADATA,
     CONF_ENTRY_LOG_LEVEL,
     CONF_ENTRY_VOLUME_NORMALIZATION_TARGET,
     CONF_LOG_LEVEL,
@@ -69,8 +70,10 @@ from music_assistant.constants import (
     DLNA_CONTENT_FEATURES_FILE,
     DLNA_CONTENT_FEATURES_REALTIME,
     ICY_HEADERS,
+    MASS_LOGO_ONLINE,
     VERBOSE_LOG_LEVEL,
     WILDCARD_BIND_IPS,
+    IcyMetadata,
 )
 from music_assistant.controllers.players.helpers import AnnounceData
 from music_assistant.controllers.streams.announcements import (
@@ -94,7 +97,6 @@ from music_assistant.controllers.streams.constants import (
     CONF_SMART_FADES_LOG_LEVEL,
     CONF_STREAM_SOURCE_MODE,
     CONF_UPGRADE_BELOW_QUALITY,
-    DECLARED_STREAM_LENGTH_SECONDS,
     DEFAULT_PORT,
     DEFAULT_VOLUME_NORMALIZATION_MODE,
     FILE_HEAD_START,
@@ -107,8 +109,15 @@ from music_assistant.controllers.streams.constants import (
     flow_limiter_enabled,
     get_available_buffer_sizes,
     get_standard_crossfade_duration,
+    output_pace,
     output_pacing_args,
     pacing_profile,
+)
+from music_assistant.controllers.streams.declared_length import (
+    StreamPart,
+    asked_stream_part,
+    declared_stream_size,
+    declared_wav_data_size,
 )
 from music_assistant.controllers.streams.delivery import ItemDelivery, item_stream_mix_refusal
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError, root_cause
@@ -171,18 +180,19 @@ from music_assistant.controllers.streams.source_length import (
 from music_assistant.controllers.streams.stream_sources import StreamSourceMode, UpgradeQuality
 from music_assistant.helpers.api import api_command
 from music_assistant.helpers.audio import (
-    calculate_content_length,
     get_mime_type,
     pcm_container_bit_depth,
+    realtime_pcm_pacer,
 )
 from music_assistant.helpers.dj_mode import dj_mode_enabled
 from music_assistant.helpers.ffmpeg import (
     CACHE_ATTR_FFMPEG_VERSION,
-    CACHE_ATTR_LIBSOXR_PRESENT,
     check_ffmpeg_version,
     get_ffmpeg_stream,
+    get_layout_stream_channels,
 )
 from music_assistant.helpers.ffmpeg import LOGGER as FFMPEG_LOGGER
+from music_assistant.helpers.player import get_shown_as
 from music_assistant.helpers.throttle_retry import (
     RequestPriority,
     request_priority,
@@ -198,7 +208,7 @@ from music_assistant.helpers.util import (
 from music_assistant.helpers.webserver import Webserver, redact_sensitive_headers
 from music_assistant.models.core_controller import CoreController
 from music_assistant.models.music_provider import MusicProvider, ProviderStreamLimitError
-from music_assistant.models.player_protocol import Delivery
+from music_assistant.models.player_protocol import Delivery, PlaybackQuirk
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine, Iterator
@@ -210,6 +220,7 @@ if TYPE_CHECKING:
     from music_assistant_models.streamdetails import StreamDetails
 
     from music_assistant.controllers.player_queues.state import PlayerQueueData
+    from music_assistant.helpers.ffmpeg import FlowLayout
     from music_assistant.helpers.json import SerializableType
     from music_assistant.mass import MusicAssistant
     from music_assistant.models.player_protocol import PlayerProtocol
@@ -269,6 +280,17 @@ class StreamServerInfo(DataClassDictMixin):
     base_url: str
 
 
+class _LiveItemStreamEnd(NamedTuple):
+    """A track that was paced through the live DSP stage and handed over in full."""
+
+    session_id: str
+    # the event loop time at which the player runs out of the track
+    time: float
+    queue_item_id: str
+    # the length of the track's stream
+    seconds: float
+
+
 class StreamsController(CoreController):
     """Controller to stream audio to players."""
 
@@ -311,6 +333,8 @@ class StreamsController(CoreController):
         self._live_sources = LiveSources(self)
         self._item_delivery = ItemDelivery(self)
         self._queue_stream_requests = QueueStreamRequests(self)
+        # Per queue, the last track paced through the live DSP stage and handed over in full
+        self._live_item_stream_ends: dict[str, _LiveItemStreamEnd] = {}
         # Number of queue streams (single item or flow) actively serving a player right now,
         # and of live source streams, counted for the http routes and the raw-PCM get_stream
         # helper alike. Audio analysis reads this (via audio_analysis.playback_active) to yield
@@ -485,6 +509,7 @@ class StreamsController(CoreController):
         """
         if (buffer := streamdetails.buffer) is not None:
             buffer.source_duration = seconds
+            buffer.source_duration_exact = True
 
     def is_smart_fades_active(self, queue: PlayerQueue) -> bool:
         """Return whether the queue's effective crossfade mode is smart crossfade."""
@@ -648,7 +673,7 @@ class StreamsController(CoreController):
                 default_value=CONF_BUFFER_SIZE_DEFAULT,
                 # Only offer presets the host's RAM can sustain (Balanced >= 4GB,
                 # Maximum >= 8GB); see get_available_buffer_sizes.
-                options=[ConfigValueOption(size.value) for size in get_available_buffer_sizes()],
+                options=[ConfigValueOption(size) for size in get_available_buffer_sizes()],
                 required=False,
                 category="playback",
             ),
@@ -696,14 +721,14 @@ class StreamsController(CoreController):
                 key=CONF_STREAM_SOURCE_MODE,
                 type=ConfigEntryType.STRING,
                 default_value=StreamSourceMode.BEST_QUALITY,
-                options=[ConfigValueOption(mode.value) for mode in StreamSourceMode],
+                options=[ConfigValueOption(mode) for mode in StreamSourceMode],
                 category="source_selection",
             ),
             ConfigEntry(
                 key=CONF_UPGRADE_BELOW_QUALITY,
                 type=ConfigEntryType.STRING,
                 default_value=UpgradeQuality.OFF,
-                options=[ConfigValueOption(quality.value) for quality in UpgradeQuality],
+                options=[ConfigValueOption(quality) for quality in UpgradeQuality],
                 category="source_selection",
             ),
             ConfigEntry(
@@ -869,6 +894,7 @@ class StreamsController(CoreController):
 
     async def close(self) -> None:
         """Cleanup on exit."""
+        self.audio.close()
         await self._audio_analysis.close()
         await self.live_announcements.close()
         await self._server.close()
@@ -885,7 +911,8 @@ class StreamsController(CoreController):
         """
         Resolve the stream URL for the given PlayerMedia.
 
-        :param player_id: The (protocol) player ID requesting the stream.
+        :param player_id: The (protocol) player ID requesting the stream, or the ID of a queue,
+            which stands for the own protocol of its player.
         :param media: The PlayerMedia object for which to resolve the stream URL.
         :param queue_index: Address the queue item by this queue position instead of its id,
             for a player that plays out of a cached copy of the queue: the URL then plays
@@ -914,7 +941,7 @@ class StreamsController(CoreController):
             return media.uri
         # Determine flow_mode from the playback method setting of the protocol that plays it.
         # This is done here (just-in-time) because the player's protocol determines this
-        flow_mode = _plays_as_flow(
+        flow_mode = plays_as_flow(
             protocol_player,
             media.media_type,
             allow_radio=live_transitions_enabled(self.mass),
@@ -1056,6 +1083,25 @@ class StreamsController(CoreController):
             player, queue_item, output_codec, requested_format, settles
         )
 
+    def queue_item_codec(self, player: PlayerProtocol, queue_item: QueueItem) -> ContentType:
+        """
+        Return the codec the stream a queue item plays in goes out in for a player.
+
+        That is the codec its stream url names (see `resolve_stream_url`): that of the flow
+        stream for a player that plays its queue as one, else that of the item.
+
+        :param player: The protocol that renders the stream.
+        :param queue_item: The queue item the stream carries.
+        """
+        source_is_lossy = not plays_as_flow(
+            player,
+            queue_item.media_type,
+            allow_radio=live_transitions_enabled(self.mass),
+        ) and self._item_delivery.source_is_lossy(
+            queue_item.media_type, queue_item.queue_id, queue_item.queue_item_id, None
+        )
+        return player.output_codec_for(queue_item.media_type, source_is_lossy)
+
     def serves_as_file(
         self,
         player: PlayerProtocol,
@@ -1179,9 +1225,13 @@ class StreamsController(CoreController):
         queue_item_id = queue_item.queue_item_id
         # the sweeps over open requests read the item from here, however the URL named it
         request[REQUEST_QUEUE_ITEM_ID] = queue_item_id
+        part = None
         if queue_item.media_type == MediaType.RADIO:
-            # a radio stream does not end by itself, so a player may ask to continue the one it lost
-            self._refuse_lost_stream_continuation(request, queue_item_id)
+            self._refuse_ended_radio(request, player, queue_item)
+            if (part := asked_stream_part(request, player)) is None:
+                # a radio stream does not end by itself, so a player may ask to continue the
+                # one it lost
+                self._refuse_lost_stream_continuation(request, queue_item_id)
         hls_part = request.match_info.get("hls_part")
 
         # registered before any await below: a session rotation mid-setup must be
@@ -1230,7 +1280,7 @@ class StreamsController(CoreController):
                 return await self._serve_file(request, queue, queue_item, player, plan)
 
             resp, hold_until_played_out = await self._stream_item(
-                request, queue, queue_item, player, queue_data, plan
+                request, queue, queue_item, player, queue_data, plan, part
             )
             return resp
         finally:
@@ -1302,6 +1352,16 @@ class StreamsController(CoreController):
         # work out output format/details
         fmt = request.match_info["fmt"]
         audio_format = AudioFormat(content_type=ContentType.try_parse(fmt))
+        if self.audio.stream_channel_count(player, audio_format.content_type) > 2:
+            # in a 5.1 or 7.1 stream the announcement plays on the front pair, in a sample
+            # rate and bit depth the player lists that layout in
+            audio_format = await self.audio.get_output_format(
+                output_format_str=fmt,
+                player=player,
+                content_sample_rate=audio_format.sample_rate,
+                content_bit_depth=audio_format.bit_depth,
+                media_type=MediaType.ANNOUNCEMENT,
+            )
 
         fixed_content_length = self._announcement_requires_content_length(player_id, announce_data)
 
@@ -1383,6 +1443,7 @@ class StreamsController(CoreController):
         media: PlayerMedia,
         pcm_format: AudioFormat,
         player_id: str | None = None,
+        flow_layout: FlowLayout | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Get a stream of the given media as raw PCM audio.
@@ -1395,8 +1456,15 @@ class StreamsController(CoreController):
         :param player_id: The player (protocol) that plays the stream. Its playback method
             setting decides whether a queue plays as one continuous (flow) stream, and it sets
             the crossfade and processing of the stream.
+        :param flow_layout: The layout of a multi-channel player to build a continuous (flow)
+            stream in: every item of the queue is brought into it, in the channel count of
+            the stream of that layout (see `get_layout_stream_channels`). Media that plays
+            by itself (an item of a player that plays item by item, a radio station, a live
+            source) is read without it.
         :raises AudioError: If the media is a live source session that is no longer the one
             playing.
+        :raises ValueError: If a continuous stream is asked for in another channel count
+            than its layout plays in.
         """
         # select audio source
         if media.media_type == MediaType.ANNOUNCEMENT:
@@ -1427,13 +1495,24 @@ class StreamsController(CoreController):
             protocol_player = (
                 self.mass.players.get_output_protocol(player_id) if player_id else None
             )
-            if _plays_as_flow(
+            if plays_as_flow(
                 protocol_player,
                 media.media_type,
                 allow_radio=live_transitions_enabled(self.mass),
             ):
+                if flow_layout is not None and pcm_format.channels != (
+                    get_layout_stream_channels(flow_layout.layout)
+                ):
+                    raise ValueError(
+                        f"No continuous stream of {pcm_format.channels} channels is built in "
+                        f"the {flow_layout.layout.value} layout"
+                    )
                 return self._queue_flow_pcm(
-                    media.source_id, media.queue_item_id, media.queue_session_id, pcm_format
+                    media.source_id,
+                    media.queue_item_id,
+                    media.queue_session_id,
+                    pcm_format,
+                    flow_layout,
                 )
             # single item stream (e.g. radio or non-flow mode)
             return self._queue_item_pcm(
@@ -1744,6 +1823,10 @@ class StreamsController(CoreController):
             queue, queue_item, player
         )
         mix_mode = _item_mix_mode(crossfade_mode, fade_in_pending)
+        # an item served in parts (a file or an HLS stream with its length) keeps its own
+        # pace, so it gets no live DSP stage
+        output_codec = ContentType.try_parse(request.match_info["fmt"])
+        dsp_stage = self.item_delivery(player, queue_item, output_codec) == Delivery.STREAM
 
         # pick output format based on the streamdetails and player capabilities
         pcm_format = await self.audio.select_pcm_format(
@@ -1751,6 +1834,8 @@ class StreamsController(CoreController):
             streamdetails=queue_item.streamdetails,
             crossfade_enabled=mix_mode is not None,
             overlay_active=mix_overlay,
+            dsp_stage=dsp_stage,
+            output_codec=output_codec,
         )
         output_format = await self.audio.get_output_format(
             output_format_str=request.match_info["fmt"],
@@ -1772,16 +1857,18 @@ class StreamsController(CoreController):
             if queue_item.media_type != MediaType.TRACK
             else DLNA_CONTENT_FEATURES
         )
-        # a radio item carries its titles in the stream for a player that shows them
+        # a radio station is one stream for all it plays, so it carries its titles itself
         icy = (
-            self._icy_framing(request, lambda: queue_item, full=False)
-            if player.shows_stream_titles and queue_item.media_type == MediaType.RADIO
+            self._icy_framing(
+                request, player, lambda: _icy_track_info(self.audio_analysis, queue_item)
+            )
+            if queue_item.media_type == MediaType.RADIO
             else None
         )
         headers = {
             **DEFAULT_STREAM_HEADERS,
             **(icy.headers if icy else {}),
-            "icy-name": sanitize_http_header_value(queue_item.name),
+            "icy-name": sanitize_http_header_value(get_shown_as(queue_item) or queue_item.name),
             "contentFeatures.dlna.org": dlna_features,
             "Content-Type": get_mime_type(output_format.output_format_str),
         }
@@ -1804,6 +1891,7 @@ class StreamsController(CoreController):
         player: PlayerProtocol,
         queue_data: PlayerQueueData,
         plan: _ItemStreamPlan,
+        part: range | None = None,
     ) -> tuple[web.StreamResponse, bool]:
         """
         Answer a request for a queue item with a stream without a length.
@@ -1814,6 +1902,8 @@ class StreamsController(CoreController):
         :param player: The protocol that renders the stream for the player that fetches it.
         :param queue_data: The record of the queue, which tells whether its session still plays.
         :param plan: The formats, the mixing and the headers the item is streamed with.
+        :param part: The bytes of the stream to answer with, as a part of a file, None for
+            the stream itself.
         :return: The response, and whether to close it only once the player played the
             item out.
         """
@@ -1821,11 +1911,17 @@ class StreamsController(CoreController):
         queue_id = request.match_info["queue_id"]
         session_id = request.match_info["session_id"]
         queue_item_id = queue_item.queue_item_id
-        resp = web.StreamResponse(status=200, reason="OK", headers=plan.headers)
-        if player.requires_content_length:
-            resp.content_length = calculate_content_length(
-                plan.output_format, DECLARED_STREAM_LENGTH_SECONDS
-            )
+        stream_part = None
+        if part is None:
+            resp = web.StreamResponse(status=200, reason="OK", headers=plan.headers)
+            if PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.playback_quirks:
+                resp.content_length = declared_stream_size(plan.output_format)
+        else:
+            # a part is cut by its place in the stream, which titles framed in would shift
+            headers = {k: v for k, v in plan.headers.items() if k != "icy-metaint"}
+            plan = replace(plan, icy=None, headers=headers)
+            stream_part = StreamPart(part, plan.output_format, headers)
+            resp = stream_part.response
 
         await resp.prepare(request)
 
@@ -1833,10 +1929,28 @@ class StreamsController(CoreController):
         if request.method != "GET":
             return resp, False
 
-        audio_bytes = self._encode_item_stream(request, queue, queue_item, player, plan)
+        audio_bytes = self._encode_item_stream(
+            request,
+            queue,
+            queue_item,
+            player,
+            plan,
+            wav_data_size=declared_wav_data_size(plan.output_format) if stream_part else None,
+        )
+        if stream_part is not None:
+            audio_bytes = stream_part.cut(audio_bytes)
         first_chunk_received, stream_completed, stream_failure = await self._write_item_stream(
             request, resp, queue_item, player, queue_data, plan, audio_bytes
         )
+        if stream_part is not None and stream_part.sent:
+            # the response ended at its part, the station plays on
+            stream_completed = False
+            if stream_part.read_out:
+                # the station goes on where the file of it ends: its queue starts it again,
+                # while its player still plays it
+                self.mass.player_queues.restart_lost_flow_stream(
+                    queue_id, session_id, only_while_playing=True, queue_item_id=queue_item_id
+                )
         hold_until_played_out = False
         if (
             first_chunk_received
@@ -1855,7 +1969,9 @@ class StreamsController(CoreController):
             # relays the 'Connection: close' we advertise without applying it -
             # so the player waits out a stream that already ended (as the flow route)
             resp.force_close()
-        elif player.requires_content_length:
+        elif (
+            stream_part is None and PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.playback_quirks
+        ):
             # the body ends short of the length declared above: without a close the
             # player waits for the rest. Such a player drops the audio it holds at the
             # close, so it is closed once it played the item out (after the request's cleanup)
@@ -1869,6 +1985,7 @@ class StreamsController(CoreController):
         queue_item: QueueItem,
         player: PlayerProtocol,
         plan: _ItemStreamPlan,
+        wav_data_size: int | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Return the audio of a queue item as the player gets it, paced for its stream.
@@ -1878,6 +1995,8 @@ class StreamsController(CoreController):
         :param queue_item: The queue item, with its stream details resolved.
         :param player: The protocol that renders the stream for the player that fetches it.
         :param plan: The formats and the mixing the item is streamed with.
+        :param wav_data_size: Size in bytes of the audio the header of a WAV stream declares,
+            None for a stream of unknown length.
         """
         assert queue_item.streamdetails is not None  # for type checking
         queue_id = request.match_info["queue_id"]
@@ -1919,6 +2038,8 @@ class StreamsController(CoreController):
             session_id=session_id,
             queue_item_id=queue_item.queue_item_id,
             pacing_args=output_pacing_args(pacing),
+            stage_pacing=None if queue_item.streamdetails.is_realtime else pacing,
+            wav_data_size=wav_data_size,
         )
 
     async def _write_item_stream(
@@ -2042,14 +2163,43 @@ class StreamsController(CoreController):
                 "Denying flow stream request from %s: its session already streamed to the end",
                 player.display_name,
             )
-            if request.headers.get("Range") and (range_start := request.http_range.start):
-                # a Cast receiver resumes a stream that closed short of its declared length;
-                # a 404 makes it drop its buffer, a 416 lets it play out and finish
-                raise web.HTTPRequestRangeNotSatisfiable(
-                    headers={"Content-Range": f"bytes */{range_start}"}
-                )
-            raise web.HTTPNotFound(reason=f"Flow stream already finished: {session_id}")
+            _refuse_ended_stream(request, f"Flow stream already finished: {session_id}")
         self._refuse_lost_stream_continuation(request)
+
+    def _refuse_ended_radio(
+        self, request: web.Request, player: PlayerProtocol, queue_item: QueueItem
+    ) -> None:
+        """
+        Refuse a request for a radio item that already streamed to its end, and move its queue on.
+
+        :param request: The request of the player.
+        :param player: The protocol that renders the stream for the player that fetches it.
+        :param queue_item: The radio item the request is for.
+        :raises web.HTTPNotFound: When all of the item's audio already went out to a player in
+            the playback session of the request.
+        :raises web.HTTPRequestRangeNotSatisfiable: When it did, and the player resumes at an
+            offset.
+        """
+        queue_id = request.match_info["queue_id"]
+        session_id = request.match_info["session_id"]
+        if (
+            request.method != "GET"
+            # a player fetches the parts of an HLS stream until it played out what it holds
+            or request.match_info.get("hls_part") is not None
+            or not self.served_to_end(queue_id, session_id, queue_item.queue_item_id)
+        ):
+            return
+        # the source of the station ended; a player that opens its stream again (Sonos
+        # reconnects to a stream url that ended) would replay it from its start, over and over
+        self.logger.debug(
+            "Denying the stream of %s to %s: it already streamed to its end",
+            queue_item.name,
+            player.display_name,
+        )
+        self.mass.player_queues.move_past_ended_item(queue_id, session_id, queue_item.queue_item_id)
+        _refuse_ended_stream(
+            request, f"Radio item already streamed to its end: {queue_item.queue_item_id}"
+        )
 
     def _refuse_lost_stream_continuation(
         self, request: web.Request, queue_item_id: str | None = None
@@ -2105,6 +2255,8 @@ class StreamsController(CoreController):
             start_streamdetails=start_queue_item.streamdetails,
             crossfade_enabled=self.flow_stream_blends_items(queue, start_queue_item),
             overlay_active=mix_overlay,
+            dsp_stage=True,
+            output_codec=ContentType.try_parse(request.match_info["fmt"]),
         )
 
         # work out output format/details
@@ -2148,20 +2300,11 @@ class StreamsController(CoreController):
             content length, which `QueueStreamRequests.finish_flow_stream` then closes.
         """
         queue_id = request.match_info["queue_id"]
-        player_id = request.match_info["player_id"]
         session_id = request.match_info["session_id"]
-        # work out ICY metadata support
-        icy_preference = self.mass.config.get_protocol_value(
-            player_id,
-            CONF_ENTRY_ENABLE_ICY_METADATA.key,
-            CONF_ENTRY_ENABLE_ICY_METADATA.default_value,
-        )
         # use current item here and not buffered item, otherwise
         # the icy metadata will be too much ahead
-        icy = (
-            self._icy_framing(request, lambda: queue.current_item, full=icy_preference == "full")
-            if icy_preference != "disabled"
-            else None
+        icy = self._icy_framing(
+            request, player, lambda: _icy_track_info(self.audio_analysis, queue.current_item)
         )
 
         # prepare request, add some DLNA/UPNP compatible headers.
@@ -2177,10 +2320,8 @@ class StreamsController(CoreController):
         }
 
         resp = web.StreamResponse(status=200, reason="OK", headers=headers)
-        if player.requires_content_length:
-            resp.content_length = calculate_content_length(
-                plan.output_format, DECLARED_STREAM_LENGTH_SECONDS
-            )
+        if PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.playback_quirks:
+            resp.content_length = declared_stream_size(plan.output_format)
 
         await resp.prepare(request)
 
@@ -2231,7 +2372,7 @@ class StreamsController(CoreController):
 
         if not self.mass.player_queues.flow_stream_finished(queue_id):
             self._queue_stream_requests.watch_lost_stream(request, queue_data, session_id, player)
-        return resp, not cut_off and player.requires_content_length
+        return resp, not cut_off and PlaybackQuirk.REQUIRES_CONTENT_LENGTH in player.playback_quirks
 
     async def _write_flow_stream(
         self,
@@ -2353,12 +2494,17 @@ class StreamsController(CoreController):
         file = self._file_streams.get(url_player_id, key)
         if file is None and not from_first_byte:
             file = self._file_streams.get(url_player_id, key, any_start=True)
-        if file is not None and file.output_format.content_type != plan.output_format.content_type:
+        if file is not None and (
             # a url names the codec of its file: the item was fetched in another one before,
             # by a url that was made for another item at its position or before it was loaded
-            file.close()
+            file.output_format.content_type != plan.output_format.content_type
+            # a probe settles nothing: the first request for the audio from the first byte
+            # declares the length from what is known by then
+            or (request.method == "GET" and from_first_byte and not file.fetched)
+        ):
+            self._file_streams.discard(url_player_id, file)
             file = None
-        requested_again = file is not None
+        requested_again = file is not None and file.fetched
         if file is None:
             frames, mix = self._declared_length(
                 request,
@@ -2380,6 +2526,8 @@ class StreamsController(CoreController):
             )
             file.mix = mix
             self._file_streams.add(url_player_id, key, file)
+        if request.method == "GET":
+            file.fetched = True
         if file.mix is not None and (max_size := file.mix.max_size) is not None:
             # what the mixes left of the track is known before a request reaches its end
             file.end_at(file.offset_of(max_size))
@@ -2656,6 +2804,8 @@ class StreamsController(CoreController):
                 pacing_args=output_pacing_args(burst=burst),
                 encode_format=file.encode_format,
                 encoder_args=file.encoder_args,
+                # a file keeps the audio it encoded, so a DSP change restarts its session
+                allow_stage=False,
             )
         ) as encoded:
             async for chunk in encoded:
@@ -2670,7 +2820,7 @@ class StreamsController(CoreController):
             # a mix ends its file on purpose: the end of the track is in the next file
             fill = (
                 file.mix is None
-                and player.requires_complete_files
+                and PlaybackQuirk.REQUIRES_COMPLETE_FILES in player.playback_quirks
                 and file.size - position <= MAX_FILL_SECONDS * file.byte_rate
             )
             self.logger.debug(
@@ -2828,6 +2978,7 @@ class StreamsController(CoreController):
                 lambda: _source_read_out(queue_item, mix),
                 queue_item.name,
                 self.logger,
+                short_segments=player.needs_short_hls_segments,
                 realtime=profile == PacingProfile.REALTIME,
                 start_position=key.start_position,
             )
@@ -2837,7 +2988,7 @@ class StreamsController(CoreController):
         headers = {
             **_HLS_HEADERS,
             "Content-Type": get_mime_type("mp4"),
-            "icy-name": sanitize_http_header_value(queue_item.name),
+            "icy-name": sanitize_http_header_value(get_shown_as(queue_item) or queue_item.name),
         }
         if part == PLAYLIST_NAME:
             headers["Content-Type"] = get_mime_type("m3u8")
@@ -2971,6 +3122,8 @@ class StreamsController(CoreController):
                 pacing_args=[],
                 encode_format=hls.encode_format,
                 encoder_args=encoder_args,
+                # the stream keeps the segments it encoded, so a DSP change restarts its session
+                allow_stage=False,
             )
         ) as encoded:
             async for chunk in encoded:
@@ -3248,6 +3401,7 @@ class StreamsController(CoreController):
         queue_id: str,
         session_id: str,
         queue_item_id: str | None = None,
+        live_source: bool = False,
     ) -> AsyncGenerator[bytes]:
         """
         Return the encode of a live HLS stream, paced as a stream of its source is.
@@ -3263,6 +3417,7 @@ class StreamsController(CoreController):
         :param queue_id: The queue, or player of a live source, the stream plays on.
         :param session_id: The playback session the stream belongs to.
         :param queue_item_id: The queue item, for the stream of a single item.
+        :param live_source: Whether the audio is that of a live source.
         """
         return self._player_encode(
             audio_input,
@@ -3275,6 +3430,8 @@ class StreamsController(CoreController):
             pacing_args=output_pacing_args(burst=live.head_start_seconds),
             encode_format=encode_format_of(output_format),
             encoder_args=encoder_args(output_format.sample_rate, LIVE_SEGMENT_SECONDS),
+            live_source=live_source,
+            head_start=live.head_start_seconds,
         )
 
     def _queue_flow_pcm(
@@ -3283,6 +3440,7 @@ class StreamsController(CoreController):
         queue_item_id: str,
         session_id: str | None,
         pcm_format: AudioFormat,
+        flow_layout: FlowLayout | None,
     ) -> AsyncGenerator[bytes]:
         """
         Return the flow stream of a queue as raw PCM, for a player that takes it directly.
@@ -3291,6 +3449,7 @@ class StreamsController(CoreController):
         :param queue_item_id: The item the playback session started at.
         :param session_id: The playback session the stream belongs to.
         :param pcm_format: The PCM format to stream in.
+        :param flow_layout: The layout of a multi-channel player to build the stream in.
         """
         queue = self.mass.player_queues.get(queue_id)
         assert queue
@@ -3305,7 +3464,7 @@ class StreamsController(CoreController):
             session_id=session_id,
         )
         flow_stream = self._flow_audio_input(
-            queue, start_queue_item, pcm_format, mix_overlay, session_id
+            queue, start_queue_item, pcm_format, mix_overlay, session_id, flow_layout=flow_layout
         )
         # Direct PCM consumers bypass the HTTP and HLS player encoder.
         if flow_limiter_enabled(self.mass):
@@ -3361,6 +3520,7 @@ class StreamsController(CoreController):
             mix_overlay,
             session_id,
             player_id,
+            pulled=True,
         )
         # the HTTP route and the flow stream record the first chunk that goes out to the
         # player; this stream is handed to the player provider itself, so record it here, on
@@ -3374,7 +3534,7 @@ class StreamsController(CoreController):
         )
         return self._count_as_output_stream(inner_stream)
 
-    def _item_audio_input(
+    def _item_audio_input(  # noqa: PLR0913
         self,
         queue: PlayerQueue,
         queue_item: QueueItem,
@@ -3386,6 +3546,8 @@ class StreamsController(CoreController):
         session_id: str | None,
         player_id: str | None,
         consumer_connected: Callable[[], bool] | None = None,
+        *,
+        pulled: bool = False,
     ) -> AsyncGenerator[bytes]:
         """
         Return the audio of the single item stream of a queue item, as PCM.
@@ -3401,6 +3563,7 @@ class StreamsController(CoreController):
         :param session_id: The playback session the stream belongs to.
         :param player_id: The id the player fetches the stream under.
         :param consumer_connected: Reports whether the consumer of the stream is still there.
+        :param pulled: Whether a protocol pulls the stream as raw PCM.
         """
         audio_input: AsyncGenerator[bytes]
         if player is not None and _item_mix_mode(crossfade_mode, fade_in_pending) is not None:
@@ -3417,6 +3580,7 @@ class StreamsController(CoreController):
                 session_id=session_id,
                 consumer_connected=consumer_connected,
                 player_id=player_id,
+                pulled=pulled,
             )
         else:
             # no crossfade, just a regular single item stream
@@ -3444,6 +3608,7 @@ class StreamsController(CoreController):
         mix_overlay: bool,
         session_id: str | None,
         consumer_connected: Callable[[], bool] | None = None,
+        flow_layout: FlowLayout | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Return the audio of the flow stream of a queue, as PCM.
@@ -3454,6 +3619,7 @@ class StreamsController(CoreController):
         :param mix_overlay: Whether an overlay is mixed into the stream.
         :param session_id: The playback session the stream belongs to.
         :param consumer_connected: Reports whether the consumer of the stream is still there.
+        :param flow_layout: The layout of a multi-channel player to build the stream in.
         """
         flow_stream = self.audio.get_queue_flow_stream(
             queue=queue,
@@ -3461,6 +3627,7 @@ class StreamsController(CoreController):
             pcm_format=pcm_format,
             session_id=session_id,
             consumer_connected=consumer_connected,
+            flow_layout=flow_layout,
         )
         if mix_overlay:
             flow_stream = self.audio.get_overlay_mixed_stream(queue, flow_stream, pcm_format)
@@ -3515,9 +3682,17 @@ class StreamsController(CoreController):
         encode_format: AudioFormat | None = None,
         encoder_args: list[str] | None = None,
         chunk_size: int | None = None,
+        live_source: bool = False,
+        allow_stage: bool = True,
+        stage_pacing: PacingProfile | None = None,
+        head_start: float | None = None,
+        wav_data_size: int | None = None,
     ) -> AsyncGenerator[bytes]:
         """
         Return audio encoded for a player, through the filters of its output plan.
+
+        A stream that starts while the player's DSP is live runs that DSP in a stage that
+        follows DSP changes while it plays (see `StreamsAudio.get_live_dsp_stream`).
 
         :param audio_input: The audio to encode, as PCM.
         :param player: The protocol that renders the audio for the player.
@@ -3531,12 +3706,23 @@ class StreamsController(CoreController):
         :param encode_format: Format the encode writes, when the output is cut from it.
         :param encoder_args: Extra ffmpeg output arguments of the encode.
         :param chunk_size: Size of the chunks to yield, None for what the encode has written.
+        :param live_source: Whether the audio is that of a live source.
+        :param allow_stage: False for a stream that must keep a pace the stage cannot have, so a
+            DSP change restarts its session.
+        :param stage_pacing: The pacing profile of an item that is not realtime. When the item
+            gets the stage, the server paces it from when the player runs out of the track
+            before, instead of `pacing_args`.
+        :param head_start: Seconds of audio `pacing_args` hand over ahead of playback, None for
+            the head start of a buffered track.
+        :param wav_data_size: Size in bytes of the audio the header of a WAV stream declares,
+            None for a stream of unknown length.
         """
         # this final ffmpeg process in the chain converts raw lossless PCM into
         # the desired output format for the player including any player specific
         # filter params such as channels mixing, DSP, resampling and, only if
         # needed, encoding to lossy formats
-        output_plan = self.audio.get_player_output_plan(
+        get_output_plan = partial(
+            self.audio.get_player_output_plan,
             protocol_id=player.protocol_id,
             input_format=pcm_format,
             output_format=output_format,
@@ -3545,19 +3731,128 @@ class StreamsController(CoreController):
             session_id=session_id,
             queue_item_id=queue_item_id,
         )
+        staged_input, filter_params = self.audio.get_live_dsp_stream(
+            audio_input,
+            get_output_plan(),
+            get_output_plan,
+            None if live_source else (queue_id, session_id, queue_item_id),
+            allow_stage=allow_stage,
+            head_start=head_start,
+            heard_at=partial(
+                self._heard_at,
+                player,
+                None
+                if live_source or queue_item_id is None
+                else (queue_id, session_id, queue_item_id),
+            ),
+        )
+        if (
+            stage_pacing is not None
+            and queue_item_id is not None
+            and staged_input is not audio_input
+        ):
+            staged_input = self._pace_live_item_stream(
+                staged_input, pcm_format, queue_id, session_id, queue_item_id, stage_pacing
+            )
+            pacing_args = []
         # Only queue flows have no item id. Keep the cached DSP plan unchanged.
-        filters = output_plan.filter_params
+        filters = filter_params
         if queue_item_id is None and flow_limiter_enabled(self.mass):
             filters = [*filters, FLOW_MASTER_LIMITER]
         return get_ffmpeg_stream(
-            audio_input=audio_input,
+            audio_input=staged_input,
             input_format=pcm_format,
             output_format=encode_format or output_format,
             filter_params=filters,
             chunk_size=chunk_size,
             extra_input_args=pacing_args,
             extra_output_args=encoder_args,
+            zero_wav_data_size=PlaybackQuirk.REQUIRES_ZERO_WAV_DATA_SIZE in player.playback_quirks,
+            wav_data_size=wav_data_size,
         )
+
+    async def _pace_live_item_stream(
+        self,
+        audio_input: AsyncGenerator[bytes],
+        pcm_format: AudioFormat,
+        queue_id: str,
+        session_id: str,
+        queue_item_id: str,
+        profile: PacingProfile,
+    ) -> AsyncGenerator[bytes]:
+        """
+        Pace a track that follows DSP changes, so the player holds no more than its head start.
+
+        :param audio_input: The track's PCM stream after the live DSP stage.
+        :param pcm_format: The format of the PCM stream.
+        :param queue_id: The queue the track plays in.
+        :param session_id: The playback session the track plays in.
+        :param queue_item_id: The queue item of the track.
+        :param profile: The kind of source the track comes from, which sets its head start.
+        """
+        # Do not remove this pacing to "fix" slow buffering. See the usage policy.
+        # A DSP change is only heard once the audio buffered ahead has played, and a
+        # player that fetches a track once the one before is downloaded still holds the
+        # rest of that one. That rest counts against the head start, which goes out at the
+        # pace while the rest plays, so the player never holds more than the head start
+        pace, burst, catchup = output_pace(profile)
+        start_time = plays_from = self.mass.loop.time()
+        ended = self._live_item_stream_ends.get(queue_id)
+        if ended is not None and ended.session_id == session_id:
+            plays_from = max(start_time, ended.time)
+            held = plays_from - start_time
+            start_time = max(start_time, plays_from - burst)
+            burst = max(0.0, burst - held)
+        seconds = 0.0
+        async with (
+            aclosing(audio_input),
+            aclosing(
+                realtime_pcm_pacer(audio_input, pcm_format, burst, pace, start_time, catchup)
+            ) as paced,
+        ):
+            async for chunk in paced:
+                seconds += len(chunk) / pcm_format.pcm_sample_size
+                yield chunk
+        self._live_item_stream_ends[queue_id] = _LiveItemStreamEnd(
+            session_id, plays_from + seconds, queue_item_id, seconds
+        )
+
+    def _heard_at(
+        self, player: PlayerProtocol, item: tuple[str, str, str] | None, seconds: float
+    ) -> float | None:
+        """
+        Return the event loop time a player plays a position of a stream it is served.
+
+        :param player: The protocol the stream is served to.
+        :param item: The queue id, session id and queue item id of a stream of one queue item,
+            None for a stream the player plays for as long as it reads it.
+        :param seconds: The position in seconds of audio from the start of the stream.
+        :return: None when the position the player reports does not tell.
+        """
+        if (
+            player.playback_state != PlaybackState.PLAYING
+            or (position := player.corrected_elapsed_time) is None
+        ):
+            return None
+        ahead = seconds - position
+        if item is not None:
+            queue_id, session_id, queue_item_id = item
+            queue = self.mass.player_queues.get(queue_id)
+            if queue is None or (playing := queue.current_item) is None:
+                return None
+            ended = self._live_item_stream_ends.get(queue_id)
+            if ended is not None and ended.session_id != session_id:
+                ended = None
+            if ended is not None and ended.queue_item_id == queue_item_id:
+                # an earlier stream of the same item, as with repeat one. The position does not
+                # tell which of the two the player plays
+                return None
+            if playing.queue_item_id != queue_item_id:
+                # the player still plays the item before, which the position it reports is in
+                if ended is None or ended.queue_item_id != playing.queue_item_id:
+                    return None
+                ahead += ended.seconds
+        return self.mass.loop.time() + max(0.0, ahead)
 
     def _select_item_mix(
         self, queue: PlayerQueue, queue_item: QueueItem, player: PlayerProtocol | None
@@ -3685,41 +3980,26 @@ class StreamsController(CoreController):
             announce_player = player.resolve_output_protocol()
         if announce_player is None:
             return False
-        return announce_player.requires_content_length
+        return PlaybackQuirk.REQUIRES_CONTENT_LENGTH in announce_player.playback_quirks
 
     def _icy_framing(
         self,
         request: web.Request,
-        current_item: Callable[[], QueueItem | None],
-        *,
-        full: bool,
+        player: PlayerProtocol,
+        track_info: Callable[[], tuple[str, str | None]],
     ) -> _IcyFraming | None:
         """
-        Return the ICY framing of a stream, None when the player does not ask for metadata.
+        Return the ICY framing of a stream, None when its player gets no track info in it.
 
         :param request: The stream request.
-        :param current_item: Returns the item the stream plays at the moment it is called.
-        :param full: Whether to add the image of the item.
+        :param player: The protocol that renders the stream for the player that fetches it.
+        :param track_info: Returns the title and the image url (if any) of what the stream plays
+            at the moment it is called.
         """
-        if request.headers.get("Icy-MetaData", "") != "1":
+        setting = player.icy_metadata
+        if setting is IcyMetadata.DISABLED or request.headers.get("Icy-MetaData", "") != "1":
             return None
-        return _IcyFraming(
-            lambda: _icy_metadata_block(self.audio_analysis, current_item(), full=full),
-            full=full,
-        )
-
-    def _icy_title_framing(
-        self, request: web.Request, title: Callable[[], str]
-    ) -> _IcyFraming | None:
-        """
-        Return the ICY framing of a stream with a title alone, None when the player asks for none.
-
-        :param request: The stream request.
-        :param title: Returns the title of what the stream plays at the moment it is called.
-        """
-        if request.headers.get("Icy-MetaData", "") != "1":
-            return None
-        return _IcyFraming(lambda: _icy_block(title()), full=False)
+        return _IcyFraming(track_info, full=setting is IcyMetadata.FULL)
 
     def _get_flow_start_item(self, queue: PlayerQueue, queue_item_id: str) -> QueueItem | None:
         """
@@ -3933,15 +4213,16 @@ class StreamsController(CoreController):
 class _IcyFraming:
     """Frames the titles of what a stream plays into its audio, as ICY metadata."""
 
-    def __init__(self, metadata_block: Callable[[], bytes], *, full: bool) -> None:
+    def __init__(self, track_info: Callable[[], tuple[str, str | None]], *, full: bool) -> None:
         """
         Initialize the framing of one stream.
 
-        :param metadata_block: Returns the metadata block of what the stream plays at the
-            moment it is called.
-        :param full: Whether the blocks carry an image, which sends them less often.
+        :param track_info: Returns the title and the image url (if any) of what the stream plays
+            at the moment it is called.
+        :param full: Whether the blocks carry the image, which sends them less often.
         """
-        self._metadata_block = metadata_block
+        self._track_info = track_info
+        self._full = full
         self._interval = 256000 if full else 16384
         self._bytes_until_meta = self._interval
 
@@ -3961,7 +4242,8 @@ class _IcyFraming:
             yield head
             self._bytes_until_meta -= len(head)
             if self._bytes_until_meta == 0:
-                yield self._metadata_block()
+                title, image_url = self._track_info()
+                yield _icy_block(title, image_url if self._full else None)
                 self._bytes_until_meta = self._interval
 
 
@@ -3979,7 +4261,7 @@ class _ItemStreamPlan:
     pcm_format: AudioFormat
     output_format: AudioFormat
     headers: dict[str, str]
-    # frames the titles into the stream, for a radio item on a player that shows them
+    # frames the titles into the stream of a radio item, for a player that gets them
     icy: _IcyFraming | None
 
     @property
@@ -3998,16 +4280,17 @@ class _FlowStreamPlan:
     output_format: AudioFormat
 
 
-def _icy_metadata_block(
-    audio_analysis: AudioAnalysisController, current_item: QueueItem | None, *, full: bool
-) -> bytes:
+def _icy_track_info(
+    audio_analysis: AudioAnalysisController, current_item: QueueItem | None
+) -> tuple[str, str | None]:
     """
-    Return the length-prefixed ICY metadata block for the item a stream plays.
+    Return the title and the image url (if any) a stream shows for the item it plays.
 
     :param audio_analysis: The controller that tells the metadata shown for a stream.
     :param current_item: The item the stream plays, if any.
-    :param full: Whether to add the image of the item.
     """
+    if shown_as := get_shown_as(current_item):
+        return shown_as, MASS_LOGO_ONLINE
     stream_metadata = (
         audio_analysis.shown_stream_metadata(current_item.streamdetails)
         if current_item and current_item.streamdetails
@@ -4023,8 +4306,7 @@ def _icy_metadata_block(
         title = current_item.name
     else:
         title = "Music Assistant"
-    image_url = current_item.image.path if full and current_item and current_item.image else None
-    return _icy_block(title, image_url)
+    return title, current_item.image.path if current_item and current_item.image else None
 
 
 def _icy_block(title: str, image_url: str | None = None) -> bytes:
@@ -4061,7 +4343,7 @@ def _icy_field(value: str) -> str:
 def _volume_normalization_preference_options() -> list[ConfigValueOption]:
     """Return the normalization modes that can be picked as a preference."""
     return [
-        ConfigValueOption(mode.value)
+        ConfigValueOption(mode)
         for mode in VolumeNormalizationMode
         if mode not in OUTCOME_ONLY_NORMALIZATION_MODES
     ]
@@ -4123,11 +4405,11 @@ def _item_mix_mode(crossfade_mode: CrossfadeMode, fade_in_pending: bool) -> Cros
     return None
 
 
-def _plays_as_flow(
+def plays_as_flow(
     protocol_player: PlayerProtocol | None,
     media_type: MediaType,
     *,
-    allow_radio: bool = False,
+    allow_radio: bool | None = None,
 ) -> bool:
     """
     Return whether a queue plays as one continuous (flow) stream rather than one per item.
@@ -4137,8 +4419,16 @@ def _plays_as_flow(
 
     :param protocol_player: The protocol that plays the queue, None when none is known.
     :param media_type: The media type of what starts to play.
-    :param allow_radio: Whether internet radio may start inside a flow stream.
+    :param allow_radio: Whether internet radio may start inside a flow stream; defaults to the
+        protocol player's live-transitions setting when omitted.
     """
+    if allow_radio is None:
+        mass = getattr(protocol_player, "mass", None)
+        allow_radio = (
+            live_transitions_enabled(mass)
+            if mass is not None and getattr(mass, "config", None) is not None
+            else False
+        )
     return (
         protocol_player is not None
         and protocol_player.flow_mode
@@ -4198,6 +4488,24 @@ def _resolve_queue_item(
         if not queue_item:
             raise web.HTTPNotFound(reason=f"Unknown Queue item: {queue_item_id}")
     return queue_item
+
+
+def _refuse_ended_stream(request: web.Request, reason: str) -> NoReturn:
+    """
+    Refuse a request for a stream that already went out to its end.
+
+    :param request: The request of the player.
+    :param reason: The reason the refusal gives.
+    :raises web.HTTPRequestRangeNotSatisfiable: When the player resumes at an offset.
+    :raises web.HTTPNotFound: For any other request.
+    """
+    if request.headers.get("Range") and (range_start := request.http_range.start):
+        # a Cast receiver resumes a stream that closed short of its declared length;
+        # a 404 makes it drop its buffer, a 416 lets it play out and finish
+        raise web.HTTPRequestRangeNotSatisfiable(
+            headers={"Content-Range": f"bytes */{range_start}"}
+        )
+    raise web.HTTPNotFound(reason=reason)
 
 
 def _queue_item_key(request: web.Request, queue_item: QueueItem) -> KeptStreamKey:

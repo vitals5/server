@@ -15,7 +15,7 @@ from music_assistant_models.errors import QueueEmpty
 from music_assistant.constants import CONF_DJ_LIVE_TRANSITIONS, CONF_DJ_MODE_ENABLED
 from music_assistant.controllers.streams import StreamsController
 from music_assistant.controllers.streams.constants import FLOW_MASTER_LIMITER
-from music_assistant.controllers.streams.controller import _plays_as_flow
+from music_assistant.controllers.streams.controller import plays_as_flow
 from music_assistant.controllers.streams.flow_skip import FlowLog
 from music_assistant.controllers.streams.live_transition import (
     LiveTransitionOptions,
@@ -482,8 +482,15 @@ async def test_live_transitions_disabled_falls_back(monkeypatch: pytest.MonkeyPa
         mass.streams, queue.queue_id, cast("Any", realtime_track), transition_only=True
     )
     proto = SimpleNamespace(flow_mode=True)
-    assert not _plays_as_flow(cast("Any", proto), MediaType.RADIO, allow_radio=False)
-    assert _plays_as_flow(cast("Any", proto), MediaType.RADIO, allow_radio=True)
+    proto_with_mass = SimpleNamespace(flow_mode=True, mass=mass)
+    assert not plays_as_flow(cast("Any", proto), MediaType.RADIO, allow_radio=False)
+    assert plays_as_flow(cast("Any", proto), MediaType.RADIO, allow_radio=True)
+    assert not plays_as_flow(cast("Any", proto_with_mass), MediaType.RADIO)
+    _configure_live(mass, enabled=True, dj_mode=True)
+    assert plays_as_flow(cast("Any", proto_with_mass), MediaType.RADIO)
+    assert not plays_as_flow(cast("Any", proto_with_mass), MediaType.RADIO, allow_radio=False)
+    _configure_live(mass, enabled=False, dj_mode=True)
+    assert plays_as_flow(cast("Any", proto_with_mass), MediaType.RADIO, allow_radio=True)
     assert audio._flow_stream_needs_restart(cast("Any", radio)) is True
 
     _configure_live(mass, enabled=True, dj_mode=False)
@@ -724,8 +731,9 @@ async def test_mix_live_overlap_watchdog_timeout_kills_and_falls_back(
             pass
 
         async def iter_stderr(self) -> AsyncGenerator[str]:
-            if False:
-                yield ""
+            empty: tuple[str, ...] = ()
+            for line in empty:
+                yield line
 
         async def read(self, _size: int) -> bytes:
             await asyncio.sleep(10.0)
@@ -879,7 +887,8 @@ async def test_live_transition_resets_mixing_skip_on_error_and_supersede(
     track_d = _track_target("t4", "Track D")
 
     async def _exploding_transition(*_args: Any, **_kwargs: Any) -> AsyncGenerator[bytes]:
-        raise RuntimeError("boom")
+        if _args:
+            raise RuntimeError("boom")
         yield b""
 
     monkeypatch.setattr(

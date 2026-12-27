@@ -17,7 +17,11 @@ from music_assistant_models.streamdetails import StreamDetails
 
 from music_assistant.constants import CONF_CROSSFADE_DURATION, CONF_DJ_MODE_ENABLED
 from music_assistant.controllers.player_queues import PlayerQueuesController
-from music_assistant.controllers.player_queues.state import PlayerQueueData, SleepTimerTarget
+from music_assistant.controllers.player_queues.state import (
+    PlayerQueueData,
+    QueueStep,
+    SleepTimerTarget,
+)
 from music_assistant.controllers.streams import StreamsController
 from music_assistant.controllers.streams.audio import StreamsAudio
 from music_assistant.controllers.streams.errors import RadioStreamRefusedError
@@ -114,6 +118,7 @@ async def test_play_index_moves_the_sleep_timer_stop_to_the_new_item() -> None:
 async def test_play_index_drops_a_step_that_has_not_played_yet() -> None:
     """An item that starts to play takes the place of a next or a previous that still waits."""
     ctrl, _queue, _signals = _controller_with_stale_queue()
+    ctrl._queue_data[QUEUE_ID].step = QueueStep.WAITING
 
     await ctrl._play_index(QUEUE_ID, 1, None, fade_in=False)
 
@@ -382,11 +387,10 @@ def _playing_album() -> tuple[PlayerQueuesController, FlowLog, QueueItem]:
     return ctrl, log, data.items[1]
 
 
-async def test_explicit_transition_overrides_only_automatic_album_rule() -> None:
-    """An explicit transition may mix this album, including a cue, without changing policy."""
+async def test_explicit_transition_allows_same_album_in_dj_mode() -> None:
+    """Explicit flow transitions and DJ Mode skips may both mix same-album tracks."""
     ctrl, log, target = _playing_album()
     mass = cast("MagicMock", ctrl.mass)
-    assert not await mass.streams.trigger_flow_skip(QUEUE_ID, target)
     assert await ctrl.flow_transition(QUEUE_ID, "a", "b", 48) == {"status": "accepted"}
     assert log.target is target
     assert log.target_seek_position == 48
@@ -397,7 +401,7 @@ async def test_explicit_transition_overrides_only_automatic_album_rule() -> None
     await ctrl.restart_failed_cue(target, 48, log)
     mass.players.play_media.assert_not_awaited()
     mass.streams.release_queue_streams.assert_not_called()
-    assert not await mass.streams.trigger_flow_skip(QUEUE_ID, target)
+    assert await mass.streams.trigger_flow_skip(QUEUE_ID, target)
 
 
 @pytest.mark.parametrize(
